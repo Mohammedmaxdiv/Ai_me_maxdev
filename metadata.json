@@ -1,0 +1,8 @@
+{
+  "name": "AetherNet AI",
+  "description": "Distributed-ready multi-provider AI chat platform for Cloud APIs (Gemini, Grok/xAI), local models, and Android multi-device collaboration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">AetherNet AI</string>
+    <string name="title_activity_main">AetherNet AI</string>
+    <string name="package_name">ai.aethernet.app</string>
+    <string name="custom_url_scheme">ai.aethernet.app</string>
+</resources>

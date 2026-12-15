@@ -1,0 +1,11 @@
+{
+  "appId": "ai.aethernet.app",
+  "appName": "AetherNet AI",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": false
+  }
+}
