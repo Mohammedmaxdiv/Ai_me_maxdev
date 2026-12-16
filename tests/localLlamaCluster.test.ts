@@ -225,7 +225,40 @@ test('ClusterHub preserves client taskId on dispatch validation and built CSS ha
     })
   );
 
-  // Verify offline WASM binary is present in public/wllama
+  // Verify offline WASM binaries & favicon are present in public/
   const wasmPath = path.resolve(process.cwd(), 'public/wllama/wllama.wasm');
+  const compatWasmPath = path.resolve(process.cwd(), 'public/wllama/wllama-compat.wasm');
+  const faviconPath = path.resolve(process.cwd(), 'public/favicon.svg');
   assert.equal(fs.existsSync(wasmPath), true);
+  assert.equal(fs.existsSync(compatWasmPath), true);
+  assert.equal(fs.existsSync(faviconPath), true);
+});
+
+test('Hugging Face proxy routes enforce SSRF allowlist and repo format validation', async () => {
+  const app = createServerApp();
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+
+  try {
+    const addr = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const badRepo = await fetch(`${baseUrl}/api/hf/tree?repo=../../etc/passwd`);
+    assert.equal(badRepo.status, 400);
+
+    for (const badUrl of [
+      'http://127.0.0.1:3000/secret.gguf',
+      'https://evil.example.com/model.gguf',
+      'file:///etc/passwd',
+      'http://huggingface.co/model.gguf',
+    ]) {
+      const blocked = await fetch(
+        `${baseUrl}/api/hf/download/model.gguf?url=${encodeURIComponent(badUrl)}`
+      );
+      assert.equal(blocked.status, 400);
+    }
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
 });

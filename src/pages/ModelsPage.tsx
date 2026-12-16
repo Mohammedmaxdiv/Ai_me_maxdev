@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type DragEvent } from 'react';
 import {
   ChevronDown,
   ChevronUp,
@@ -15,6 +15,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  UploadCloud,
   X,
 } from 'lucide-react';
 import { useAppStore } from '@/src/stores/useAppStore';
@@ -28,6 +29,9 @@ import {
   type HfGgufFileCandidate,
   type HfModelSearchResult,
 } from '@/src/services/huggingFaceService';
+import { isAndroidNativeGgufSafAvailable, pickGgufFilesWithSafOrWeb } from '@/src/services/safBridge';
+import { HuggingFaceLogo, ModelFamilyLogo } from '@/src/components/BrandLogos';
+import { notificationManager } from '@/src/notifications/NotificationManager';
 import type { LocalModelEntry, LocalModelFamily } from '@/src/types';
 import { t } from '@/src/utils/i18n';
 
@@ -47,6 +51,7 @@ export function ModelsPage() {
     importLocalGgufFiles,
     addCatalogOrHfModel,
     downloadHfModel,
+    cancelDownloadHfModel,
     loadLocalModel,
     unloadLocalModel,
     deleteLocalModel,
@@ -74,6 +79,8 @@ export function ModelsPage() {
   const [hfError, setHfError] = useState<string | null>(null);
 
   const [busyModelId, setBusyModelId] = useState<string | null>(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [importingLocal, setImportingLocal] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [inspectedModel, setInspectedModel] = useState<{
     model: LocalModelEntry;
@@ -94,18 +101,72 @@ export function ModelsPage() {
     setExpandedFamilies((prev) => ({ ...prev, [fam]: !prev[fam] }));
   };
 
-  const handleLocalFilePick = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
+  const handleImportedBlobs = async (
+    blobs: Blob[],
+    opts?: { safUri?: string; names?: string[] }
+  ) => {
+    if (blobs.length === 0) return;
     setActionError(null);
+    setImportingLocal(true);
     try {
-      const files = Array.from(fileList);
-      const entry = await importLocalGgufFiles(files);
+      const entry = await importLocalGgufFiles(blobs, opts);
       if (entry) {
         setExpandedFamilies((prev) => ({ ...prev, [entry.family]: true, Local: true }));
       }
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'تعذر قراءة ملف GGUF.');
+      const msg = err instanceof Error ? err.message : 'تعذر قراءة ملف GGUF.';
+      setActionError(msg);
+      notificationManager.notify({
+        level: 'error',
+        title: lang === 'ar' ? 'تعذر إضافة النموذج المحلي' : 'Failed to import local model',
+        message: msg,
+      });
+    } finally {
+      setImportingLocal(false);
     }
+  };
+
+  const triggerLocalGgufPick = async () => {
+    setActionError(null);
+    if (isAndroidNativeGgufSafAvailable()) {
+      try {
+        const picked = await pickGgufFilesWithSafOrWeb();
+        if (picked.blobs.length > 0) {
+          await handleImportedBlobs(picked.blobs, {
+            safUri: picked.safUri,
+            names: picked.names,
+          });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'تعذر فتح منتقي الملفات SAF.';
+        setActionError(msg);
+      }
+      return;
+    }
+
+    // Trigger synchronous user-gesture input click on Web / Mobile Browser
+    ggufInputRef.current?.click();
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!isDraggingFile) setIsDraggingFile(true);
+  };
+
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDraggingFile(false);
+  };
+
+  const handleDrop = async (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDraggingFile(false);
+    const dropped = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+    if (dropped.length === 0) return;
+    await handleImportedBlobs(dropped, { names: dropped.map((f) => f.name) });
   };
 
   const handleSearchHf = async () => {
@@ -159,7 +220,9 @@ export function ModelsPage() {
     try {
       await downloadHfModel(newEntry);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Download failed');
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        setActionError(err instanceof Error ? err.message : 'Download failed');
+      }
     } finally {
       setBusyModelId(null);
     }
@@ -207,7 +270,12 @@ export function ModelsPage() {
   };
 
   return (
-    <div className="relative flex-1 overflow-y-auto px-4 pb-28 pt-5 sm:px-8">
+    <div
+      className="relative flex-1 overflow-y-auto px-4 pb-28 pt-5 sm:px-8"
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={(e) => void handleDrop(e)}
+    >
       <div className="mx-auto max-w-3xl space-y-5">
         {/* Header Summary */}
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -231,23 +299,74 @@ export function ModelsPage() {
           </button>
         </div>
 
+        {/* Drag-and-Drop / Tap Local GGUF Import Zone */}
+        <div
+          onClick={() => void triggerLocalGgufPick()}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              void triggerLocalGgufPick();
+            }
+          }}
+          className={`flex cursor-pointer flex-wrap items-center justify-between gap-3 rounded-2xl border-2 border-dashed p-4 transition-colors ${
+            isDraggingFile
+              ? 'border-teal-600 bg-teal-50 dark:border-teal-400 dark:bg-teal-950/40'
+              : 'border-slate-300 bg-white hover:border-teal-500 hover:bg-teal-50/40 dark:border-slate-700 dark:bg-slate-900/70 dark:hover:border-teal-600'
+          }`}
+        >
+          <div className="flex items-center gap-3">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-teal-50 text-teal-700 dark:bg-teal-950/60 dark:text-teal-300">
+              {importingLocal ? (
+                <Loader2 className="h-5 w-5 animate-spin" />
+              ) : (
+                <UploadCloud className="h-5 w-5" />
+              )}
+            </div>
+            <div>
+              <div className="text-sm font-bold text-slate-900 dark:text-white">
+                {lang === 'ar'
+                  ? 'اسحب ملف نموذج .gguf هنا أو اضغط للاختيار من الهاتف'
+                  : 'Drag & drop a .gguf model here or tap to pick from device'}
+              </div>
+              <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                {lang === 'ar'
+                  ? 'يدعم GGUF مقسم أو مفرد، ويقرأ الطبقات المطلوبة فقط دون تحميل كامل الملف في الرام.'
+                  : 'Supports single or sharded GGUF with demand-paged slice loading.'}
+              </div>
+            </div>
+          </div>
+          <span className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white">
+            <FolderPlus className="h-4 w-4" />
+            <span>{lang === 'ar' ? 'اختيار من الهاتف' : 'Browse GGUF'}</span>
+          </span>
+        </div>
+
         {/* Active Loaded Model Banner */}
         {rtState.loadedModel && (
           <div className="rounded-2xl border border-teal-300 bg-teal-50 p-4 dark:border-teal-800 dark:bg-teal-950/40">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2 text-xs font-semibold text-teal-800 dark:text-teal-300">
-                  <Sparkles className="h-4 w-4" />
-                  <span>{t(lang, 'modelReadyForChat')}</span>
-                </div>
-                <div className="mt-1 text-sm font-bold text-slate-900 dark:text-white">
-                  {rtState.loadedModel.name}
-                </div>
-                <div className="mt-1 flex flex-wrap gap-3 text-[11px] text-slate-600 dark:text-slate-300">
-                  <span>{rtState.threadsUsed} {lang === 'ar' ? 'مسار معالجة' : 'threads'}</span>
-                  <span>n_ctx: {rtState.nCtxLoaded}</span>
-                  <span>{rtState.nLayerLoaded} {lang === 'ar' ? 'طبقة' : 'layers'}</span>
-                  <span>KV: {settings.llamaInit.kvCacheType.toUpperCase()}</span>
+              <div className="flex items-start gap-3">
+                <ModelFamilyLogo family={rtState.loadedModel.family} size={34} />
+                <div>
+                  <div className="flex items-center gap-2 text-xs font-semibold text-teal-800 dark:text-teal-300">
+                    <Sparkles className="h-4 w-4" />
+                    <span>{t(lang, 'modelReadyForChat')}</span>
+                  </div>
+                  <div className="mt-1 text-sm font-bold text-slate-900 dark:text-white">
+                    {rtState.loadedModel.name}
+                  </div>
+                  <div className="mt-1 flex flex-wrap gap-3 text-[11px] text-slate-600 dark:text-slate-300">
+                    <span>
+                      {rtState.threadsUsed} {lang === 'ar' ? 'مسار معالجة' : 'threads'}
+                    </span>
+                    <span>n_ctx: {rtState.nCtxLoaded}</span>
+                    <span>
+                      {rtState.nLayerLoaded} {lang === 'ar' ? 'طبقة' : 'layers'}
+                    </span>
+                    <span>KV: {settings.llamaInit.kvCacheType.toUpperCase()}</span>
+                  </div>
                 </div>
               </div>
 
@@ -276,12 +395,24 @@ export function ModelsPage() {
         {/* Global progress bar when downloading / loading */}
         {(rtState.status === 'downloading' || rtState.status === 'loading') && (
           <div className="rounded-2xl border border-blue-200 bg-blue-50 p-4 dark:border-blue-900 dark:bg-blue-950/30">
-            <div className="flex items-center justify-between text-xs font-semibold text-blue-900 dark:text-blue-200">
+            <div className="flex items-center justify-between gap-2 text-xs font-semibold text-blue-900 dark:text-blue-200">
               <span className="flex items-center gap-2">
                 <Loader2 className="h-4 w-4 animate-spin" />
                 {rtState.progressStage || t(lang, 'modelLoadingNow')}
               </span>
-              <span className="tabular-nums">{rtState.progressPercent ?? 0}%</span>
+              <div className="flex items-center gap-2">
+                <span className="tabular-nums">{rtState.progressPercent ?? 0}%</span>
+                {rtState.status === 'downloading' && (
+                  <button
+                    type="button"
+                    onClick={() => cancelDownloadHfModel()}
+                    className="inline-flex min-h-[28px] items-center gap-1 rounded-lg bg-rose-600 px-2.5 text-[11px] font-semibold text-white hover:bg-rose-700"
+                  >
+                    <X className="h-3 w-3" />
+                    <span>{t(lang, 'cancel')}</span>
+                  </button>
+                )}
+              </div>
             </div>
             <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-blue-200 dark:bg-slate-800">
               <div
@@ -298,7 +429,7 @@ export function ModelsPage() {
           </div>
         )}
 
-        {/* PocketPal-style Accordion Groups */}
+        {/* Family Accordion Groups with crisp vector logos */}
         <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900/90">
           {FAMILY_ORDER.map((family) => {
             const groupModels = localModels.filter((m) => m.family === family);
@@ -311,10 +442,11 @@ export function ModelsPage() {
                 <button
                   type="button"
                   onClick={() => toggleFamily(family)}
-                  className="flex min-h-[56px] w-full items-center justify-between px-5 py-3.5 text-start transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/60"
+                  className="flex min-h-[58px] w-full items-center justify-between px-5 py-3.5 text-start transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/60"
                 >
                   <div className="flex items-center gap-3">
-                    <span className="text-base font-bold text-blue-600 dark:text-blue-400">
+                    <ModelFamilyLogo family={family} size={28} />
+                    <span className="text-base font-bold text-slate-900 dark:text-white">
                       {familyLabel}
                     </span>
                     <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
@@ -332,60 +464,84 @@ export function ModelsPage() {
                   <div className="divide-y divide-slate-100 bg-slate-50/70 px-4 py-2 dark:divide-slate-800 dark:bg-slate-950/40">
                     {groupModels.length === 0 ? (
                       <div className="py-5 text-center text-xs text-slate-500 dark:text-slate-400">
-                        {family === 'Local'
-                          ? lang === 'ar'
-                            ? 'لم يتم استيراد ملف .gguf من هاتفك بعد. اضغط (+) لإضافة ملف محلي.'
-                            : 'No local GGUF file imported yet. Tap (+) to pick a file from your device.'
-                          : lang === 'ar'
-                            ? 'لا توجد نماذج في هذه الفئة.'
-                            : 'No models in this group yet.'}
+                        {family === 'Local' ? (
+                          <button
+                            type="button"
+                            onClick={() => void triggerLocalGgufPick()}
+                            className="inline-flex items-center gap-1.5 font-semibold text-teal-700 hover:underline dark:text-teal-400"
+                          >
+                            <FolderPlus className="h-4 w-4" />
+                            <span>
+                              {lang === 'ar'
+                                ? 'لم يتم استيراد ملف .gguf من هاتفك بعد. اضغط لاختيار ملف محلي.'
+                                : 'No local GGUF imported yet. Tap to select a file from your phone.'}
+                            </span>
+                          </button>
+                        ) : lang === 'ar' ? (
+                          'لا توجد نماذج في هذه الفئة.'
+                        ) : (
+                          'No models in this group yet.'
+                        )}
                       </div>
                     ) : (
                       groupModels.map((model) => {
                         const isLoaded = rtState.loadedModel?.id === model.id;
-                        const isBusy = busyModelId === model.id;
-                        const hasLocalBlob = Boolean(localLlamaRuntime.getLocalBlobs(model.id));
+                        const isDownloadingThis =
+                          rtState.status === 'downloading' && rtState.downloadingModelId === model.id;
+                        const isBusy = busyModelId === model.id || isDownloadingThis;
+                        const hasLocalBlob = Boolean(
+                          localLlamaRuntime.getLocalBlobs(model.id) ||
+                            model.safUri ||
+                            (model.sourceKind === 'local_file' && model.isDownloaded)
+                        );
 
                         return (
                           <div key={model.id} className="space-y-3 py-3.5">
                             <div className="flex flex-wrap items-start justify-between gap-2">
-                              <div className="min-w-0 flex-1">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="text-sm font-bold text-slate-900 dark:text-white">
-                                    {model.name}
-                                  </span>
-                                  {model.quantization && (
-                                    <span className="rounded-md bg-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-800 dark:bg-slate-800 dark:text-slate-200">
-                                      {model.quantization}
+                              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                                <ModelFamilyLogo family={model.family} size={24} />
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="text-sm font-bold text-slate-900 dark:text-white">
+                                      {model.name}
                                     </span>
-                                  )}
-                                  {ramFitBadge(model.sizeBytes)}
-                                </div>
+                                    {model.quantization && (
+                                      <span className="rounded-md bg-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-800 dark:bg-slate-800 dark:text-slate-200">
+                                        {model.quantization}
+                                      </span>
+                                    )}
+                                    {ramFitBadge(model.sizeBytes)}
+                                  </div>
 
-                                <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                                  {lang === 'ar' ? model.descriptionAr || model.fileName : model.descriptionEn || model.fileName}
-                                </div>
+                                  <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                                    {lang === 'ar'
+                                      ? model.descriptionAr || model.fileName
+                                      : model.descriptionEn || model.fileName}
+                                  </div>
 
-                                <div className="mt-1.5 flex flex-wrap items-center gap-3 text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                                  <span className="inline-flex items-center gap-1">
-                                    <HardDrive className="h-3.5 w-3.5" />
-                                    {formatBytes(model.sizeBytes)}
-                                  </span>
-                                  {model.layerCount && (
-                                    <span>{model.layerCount} {lang === 'ar' ? 'طبقة' : 'layers'}</span>
-                                  )}
-                                  <span>
-                                    {model.isDownloaded || hasLocalBlob
-                                      ? lang === 'ar'
-                                        ? 'جاهز على الجهاز'
-                                        : 'Ready Offline'
-                                      : 'Hugging Face GGUF'}
-                                  </span>
+                                  <div className="mt-1.5 flex flex-wrap items-center gap-3 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                                    <span className="inline-flex items-center gap-1">
+                                      <HardDrive className="h-3.5 w-3.5" />
+                                      {formatBytes(model.sizeBytes)}
+                                    </span>
+                                    {model.layerCount && (
+                                      <span>
+                                        {model.layerCount} {lang === 'ar' ? 'طبقة' : 'layers'}
+                                      </span>
+                                    )}
+                                    <span>
+                                      {model.isDownloaded || hasLocalBlob
+                                        ? lang === 'ar'
+                                          ? 'جاهز على الجهاز'
+                                          : 'Ready Offline'
+                                        : 'Hugging Face GGUF'}
+                                    </span>
+                                  </div>
                                 </div>
                               </div>
                             </div>
 
-                            {/* Action Buttons (High Contrast Explicit Colors for WebView Compatibility) */}
+                            {/* Action Buttons */}
                             <div className="flex flex-wrap items-center gap-2">
                               {isLoaded ? (
                                 <button
@@ -395,6 +551,19 @@ export function ModelsPage() {
                                 >
                                   <Square className="h-3.5 w-3.5" />
                                   <span>{t(lang, 'unloadModelBtn')}</span>
+                                </button>
+                              ) : isDownloadingThis ? (
+                                <button
+                                  type="button"
+                                  onClick={() => cancelDownloadHfModel()}
+                                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-rose-700"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                  <span>
+                                    {lang === 'ar'
+                                      ? `إلغاء (${rtState.progressPercent ?? 0}%)`
+                                      : `Cancel (${rtState.progressPercent ?? 0}%)`}
+                                  </span>
                                 </button>
                               ) : (
                                 <>
@@ -408,7 +577,11 @@ export function ModelsPage() {
                                         try {
                                           await downloadHfModel(model);
                                         } catch (err) {
-                                          setActionError(err instanceof Error ? err.message : 'Download error');
+                                          if (!(err instanceof DOMException && err.name === 'AbortError')) {
+                                            setActionError(
+                                              err instanceof Error ? err.message : 'Download error'
+                                            );
+                                          }
                                         } finally {
                                           setBusyModelId(null);
                                         }
@@ -428,9 +601,20 @@ export function ModelsPage() {
                                     type="button"
                                     disabled={isBusy}
                                     onClick={async () => {
-                                      if (model.sourceKind === 'local_file' && !hasLocalBlob) {
-                                        ggufInputRef.current?.click();
-                                        return;
+                                      if (model.sourceKind === 'local_file') {
+                                        const canRestore =
+                                          await localLlamaRuntime.hasPersistedLocalBlobs(model);
+                                        if (!canRestore) {
+                                          notificationManager.notify({
+                                            level: 'info',
+                                            title:
+                                              lang === 'ar'
+                                                ? `أعد اختيار ${model.fileName} من جهازك`
+                                                : `Re-select ${model.fileName} from device`,
+                                          });
+                                          await triggerLocalGgufPick();
+                                          return;
+                                        }
                                       }
                                       setBusyModelId(model.id);
                                       setActionError(null);
@@ -482,20 +666,22 @@ export function ModelsPage() {
         </div>
       </div>
 
-      {/* Hidden File Input for Local .gguf picking (reads header slice via File.slice without loading RAM) */}
+      {/* Accessible off-screen file input without MIME filter so Android WebViews never grey out .gguf */}
       <input
         ref={ggufInputRef}
         type="file"
         multiple
-        accept=".gguf,.bin,*/*"
-        className="hidden"
+        className="sr-only"
         onChange={(e) => {
-          void handleLocalFilePick(e.target.files);
+          const files = e.target.files ? Array.from(e.target.files) : [];
           e.target.value = '';
+          if (files.length > 0) {
+            void handleImportedBlobs(files, { names: files.map((f) => f.name) });
+          }
         }}
       />
 
-      {/* PocketPal-style Expandable '+' Speed Dial FAB */}
+      {/* Expandable '+' Speed Dial FAB */}
       {fabOpen && (
         <div
           className="fixed inset-0 z-30 bg-slate-950/30 backdrop-blur-[1px]"
@@ -518,8 +704,8 @@ export function ModelsPage() {
               <span className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-900 shadow-md dark:border-slate-700 dark:bg-slate-900 dark:text-white">
                 {t(lang, 'addFromHuggingFace')}
               </span>
-              <span className="flex h-12 w-12 items-center justify-center rounded-2xl border border-amber-300 bg-amber-100 text-lg shadow-lg">
-                🤗
+              <span className="flex h-12 w-12 items-center justify-center rounded-2xl border border-amber-300 bg-amber-50 shadow-lg dark:border-amber-700 dark:bg-amber-950/80">
+                <HuggingFaceLogo size={28} />
               </span>
             </button>
 
@@ -527,7 +713,7 @@ export function ModelsPage() {
               type="button"
               onClick={() => {
                 setFabOpen(false);
-                ggufInputRef.current?.click();
+                void triggerLocalGgufPick();
               }}
               className="flex items-center gap-3"
             >
@@ -572,9 +758,12 @@ export function ModelsPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
           <div className="flex max-h-[85vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
             <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
-              <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                {t(lang, 'addFromHuggingFace')}
-              </h2>
+              <div className="flex items-center gap-2.5">
+                <HuggingFaceLogo size={24} />
+                <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                  {t(lang, 'addFromHuggingFace')}
+                </h2>
+              </div>
               <button
                 type="button"
                 onClick={() => setHfModalOpen(false)}
@@ -676,12 +865,15 @@ export function ModelsPage() {
                       onClick={() => void handleInspectHfRepo(repo.id)}
                       className="flex w-full items-center justify-between rounded-xl border border-slate-200 p-3 text-start transition hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800/50"
                     >
-                      <div className="min-w-0">
-                        <div className="truncate text-sm font-semibold text-slate-900 dark:text-white">
-                          {repo.id}
-                        </div>
-                        <div className="mt-1 text-xs text-slate-500">
-                          ⬇ {repo.downloads.toLocaleString()} · ❤ {repo.likes}
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <ModelFamilyLogo family={detectFamilyFromName(repo.id)} size={24} />
+                        <div className="min-w-0">
+                          <div className="truncate text-sm font-semibold text-slate-900 dark:text-white">
+                            {repo.id}
+                          </div>
+                          <div className="mt-1 text-xs text-slate-500">
+                            ⬇ {repo.downloads.toLocaleString()} · ❤ {repo.likes}
+                          </div>
                         </div>
                       </div>
                       <span className="rounded-lg bg-blue-50 px-2.5 py-1 text-xs font-semibold text-blue-700 dark:bg-blue-950/60 dark:text-blue-300">
@@ -701,11 +893,16 @@ export function ModelsPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
           <div className="flex max-h-[82vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
             <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
-              <div>
-                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                  {lang === 'ar' ? 'خريطة قراءة الأجزاء المطلوبة (GGUF Slices)' : 'Selective GGUF Layer Byte Ranges'}
-                </h3>
-                <p className="text-xs text-slate-500">{inspectedModel.model.name}</p>
+              <div className="flex items-center gap-2.5">
+                <ModelFamilyLogo family={inspectedModel.model.family} size={26} />
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    {lang === 'ar'
+                      ? 'خريطة قراءة الأجزاء المطلوبة (GGUF Slices)'
+                      : 'Selective GGUF Layer Byte Ranges'}
+                  </h3>
+                  <p className="text-xs text-slate-500">{inspectedModel.model.name}</p>
+                </div>
               </div>
               <button
                 type="button"

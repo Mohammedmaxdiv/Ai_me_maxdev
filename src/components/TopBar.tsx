@@ -14,6 +14,7 @@ import {
 import { useAppStore } from '@/src/stores/useAppStore';
 import { getAllModels, getModelById } from '@/src/providers/orchestrator';
 import { localLlamaRuntime } from '@/src/inference/LocalLlamaRuntime';
+import { AetherLogoMark, ModelFamilyLogo, ProviderLogo } from '@/src/components/BrandLogos';
 import { t } from '@/src/utils/i18n';
 
 interface TopBarProps {
@@ -124,6 +125,7 @@ export function TopBar({ onOpenVoiceHandsFree, onOpenGenerationSettings }: TopBa
         >
           <Menu className="h-5 w-5" />
         </button>
+        <AetherLogoMark size={24} />
         <span className="shrink-0 whitespace-nowrap text-sm font-bold tracking-tight text-slate-900 dark:text-white sm:text-base">
           {pageTitleMap[activePage] || t(lang, 'appName')}
         </span>
@@ -135,8 +137,13 @@ export function TopBar({ onOpenVoiceHandsFree, onOpenGenerationSettings }: TopBa
           <button
             type="button"
             onClick={() => setModelMenuOpen((v) => !v)}
-            className="inline-flex min-h-[40px] max-w-[165px] items-center gap-1.5 rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-900 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 sm:max-w-[260px] sm:px-3 sm:text-sm"
+            className="inline-flex min-h-[40px] max-w-[175px] items-center gap-1.5 rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-900 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 sm:max-w-[270px] sm:px-3 sm:text-sm"
           >
+            {currentLocalModel ? (
+              <ModelFamilyLogo family={currentLocalModel.family} size={18} />
+            ) : (
+              <ProviderLogo providerId={currentProviderId} size={16} />
+            )}
             <span className="truncate">{currentDisplayName}</span>
             <ChevronDown className="h-4 w-4 shrink-0 text-slate-500" />
           </button>
@@ -202,7 +209,10 @@ export function TopBar({ onOpenVoiceHandsFree, onOpenGenerationSettings }: TopBa
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="truncate text-sm font-semibold">{lm.name}</span>
+                            <div className="flex min-w-0 items-center gap-2">
+                              <ModelFamilyLogo family={lm.family} size={20} />
+                              <span className="truncate text-sm font-semibold">{lm.name}</span>
+                            </div>
                             {activeLoaded && (
                               <span className="rounded-md bg-teal-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
                                 {lang === 'ar' ? 'نشط' : 'Loaded'}
@@ -224,8 +234,9 @@ export function TopBar({ onOpenVoiceHandsFree, onOpenGenerationSettings }: TopBa
                   const groupLabel = pid === 'gemini' ? 'Google Gemini' : 'Grok / xAI';
                   return (
                     <div key={pid} className="mb-1.5 last:mb-0">
-                      <div className="px-3 py-1.5 text-[11px] font-bold text-slate-500 dark:text-slate-400">
-                        {groupLabel}
+                      <div className="flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                        <ProviderLogo providerId={pid} size={15} />
+                        <span>{groupLabel}</span>
                       </div>
                       {group.map((m) => {
                         const selected = m.id === currentModelId && currentProviderId === m.providerId;

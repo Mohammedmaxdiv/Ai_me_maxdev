@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="aether-bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F766E" />
+      <stop offset="55%" stop-color="#0D9488" />
+      <stop offset="100%" stop-color="#1D4ED8" />
+    </linearGradient>
+    <linearGradient id="aether-core" x1="20" y1="16" x2="44" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#CCFBF1" />
+      <stop offset="100%" stop-color="#FFFFFF" />
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#aether-bg)" />
+  <path
+    d="M32 14L47 45H39.5L36.3 38H27.7L24.5 45H17L32 14ZM32 23.6L29.6 32H34.4L32 23.6Z"
+    fill="url(#aether-core)"
+  />
+  <circle cx="32" cy="14" r="3" fill="#5EEAD4" />
+  <circle cx="19" cy="44" r="2.6" fill="#99F6E4" />
+  <circle cx="45" cy="44" r="2.6" fill="#99F6E4" />
+</svg>

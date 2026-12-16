@@ -85,6 +85,145 @@ export function createServerApp() {
     });
   });
 
+  const isAllowedHuggingFaceUrl = (rawUrl: string): URL | null => {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'https:') return null;
+      const host = parsed.hostname.toLowerCase();
+      const allowed =
+        host === 'huggingface.co' ||
+        host === 'hf.co' ||
+        host.endsWith('.huggingface.co') ||
+        host.endsWith('.hf.co');
+      return allowed ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+
+  app.get('/api/hf/search', async (req: Request, res: Response) => {
+    try {
+      const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+      const params = new URLSearchParams({
+        filter: 'gguf',
+        sort: 'downloads',
+        direction: '-1',
+        limit: '20',
+      });
+      if (q) params.set('search', q);
+      const upstream = await fetch(`https://huggingface.co/api/models?${params.toString()}`, {
+        headers: { 'User-Agent': 'AetherNet-AI/1.0' },
+      });
+      if (!upstream.ok) {
+        res.status(upstream.status).json({ error: `Hugging Face search HTTP ${upstream.status}` });
+        return;
+      }
+      const data = await upstream.json();
+      res.json(data);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Hugging Face search proxy failed',
+      });
+    }
+  });
+
+  app.get('/api/hf/tree', async (req: Request, res: Response) => {
+    try {
+      const rawRepo = typeof req.query.repo === 'string' ? req.query.repo.trim() : '';
+      const cleanRepo = rawRepo.replace(/^https?:\/\/huggingface\.co\//, '').replace(/\/+$/, '');
+      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleanRepo)) {
+        res.status(400).json({ error: 'Invalid Hugging Face repository identifier.' });
+        return;
+      }
+      const upstream = await fetch(`https://huggingface.co/api/models/${cleanRepo}/tree/main`, {
+        headers: { 'User-Agent': 'AetherNet-AI/1.0' },
+      });
+      if (!upstream.ok) {
+        res.status(upstream.status).json({ error: `Hugging Face tree HTTP ${upstream.status}` });
+        return;
+      }
+      const data = await upstream.json();
+      res.json(data);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Hugging Face tree proxy failed',
+      });
+    }
+  });
+
+  app.all('/api/hf/download/:fileName', async (req: Request, res: Response) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.status(405).json({ error: 'Method not allowed' });
+      return;
+    }
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
+    const targetUrl = isAllowedHuggingFaceUrl(rawUrl);
+    if (!targetUrl) {
+      res.status(400).json({ error: 'Invalid or non-HuggingFace model download URL.' });
+      return;
+    }
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    try {
+      const forwardHeaders: Record<string, string> = {
+        'User-Agent': 'AetherNet-AI/1.0',
+      };
+      const rangeHeader = req.header('Range');
+      if (rangeHeader) {
+        forwardHeaders.Range = rangeHeader;
+      }
+
+      const upstream = await fetch(targetUrl.toString(), {
+        method: req.method,
+        headers: forwardHeaders,
+        redirect: 'follow',
+        signal: abortController.signal,
+      });
+
+      const finalParsed = isAllowedHuggingFaceUrl(upstream.url || targetUrl.toString());
+      if (!finalParsed) {
+        res.status(403).json({ error: 'Redirect target outside allowlisted Hugging Face hosts.' });
+        return;
+      }
+
+      res.status(upstream.status);
+      for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag']) {
+        const val = upstream.headers.get(h);
+        if (val) res.setHeader(h, val);
+      }
+      res.setHeader('Cache-Control', 'no-store');
+
+      if (req.method === 'HEAD' || !upstream.body) {
+        res.end();
+        return;
+      }
+
+      const { Readable } = await import('stream');
+      const nodeStream = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502);
+        res.end();
+      });
+      nodeStream.pipe(res);
+    } catch (err) {
+      if (abortController.signal.aborted) {
+        res.end();
+        return;
+      }
+      if (!res.headersSent) {
+        res.status(502).json({
+          error: err instanceof Error ? err.message : 'Hugging Face download proxy failed',
+        });
+      } else {
+        res.end();
+      }
+    }
+  });
+
   app.post('/api/local-server/config', (req: Request, res: Response) => {
     const body = req.body as Partial<typeof localOpenAiServerConfig>;
     localOpenAiServerConfig = {
@@ -137,8 +276,13 @@ export function createServerApp() {
     }
     const { clusterHub } = await import('./server/clusterHub.ts');
     const state = clusterHub.getPublicState();
-    const readyNodes = state.nodes.filter((n) => n.consentGranted && n.authenticated && n.state !== 'offline');
-    const targetNode = readyNodes.find((n) => n.loadedModelId) || readyNodes[0];
+    const onlineNodes = state.nodes.filter((n) => n.authenticated && n.state !== 'offline');
+    const readyNodes = onlineNodes.filter((n) => n.consentGranted);
+    const targetNode =
+      readyNodes.find((n) => n.loadedModelId) ||
+      onlineNodes.find((n) => n.loadedModelId) ||
+      readyNodes[0] ||
+      onlineNodes.find((n) => n.role === 'coordinator');
 
     const body = req.body as {
       model?: string;
@@ -160,7 +304,9 @@ export function createServerApp() {
         kind: 'llama_chunk_eval',
         title: 'Local OpenAI /v1/chat/completions',
         payload: {
+          source: 'local_openai_api',
           fileName: 'openai-api',
+          messages: body.messages ?? [],
           chunkText: prompt.slice(0, 6000),
           question: body.messages?.[body.messages.length - 1]?.content || prompt,
           maxTokens: body.max_tokens ?? 256,

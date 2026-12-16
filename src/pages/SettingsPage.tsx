@@ -62,6 +62,34 @@ export function SettingsPage() {
   const [confirmClearFiles, setConfirmClearFiles] = useState(false);
   const [apiKeyDraft, setApiKeyDraft] = useState(settings.voiceAndServer.localApiKey);
   const [apiKeyModalOpen, setApiKeyModalOpen] = useState(false);
+  const [localApiTestMsg, setLocalApiTestMsg] = useState<string | null>(null);
+  const [testingLocalApi, setTestingLocalApi] = useState(false);
+
+  const handleTestLocalApi = async () => {
+    setTestingLocalApi(true);
+    setLocalApiTestMsg(null);
+    try {
+      const headers: Record<string, string> = {};
+      if (settings.voiceAndServer.localApiKey) {
+        headers.Authorization = `Bearer ${settings.voiceAndServer.localApiKey}`;
+      }
+      const res = await fetch('/v1/models', { headers });
+      const data = (await res.json()) as { data?: Array<{ id: string }>; error?: { message?: string } };
+      if (res.ok && data.data?.[0]) {
+        setLocalApiTestMsg(
+          lang === 'ar'
+            ? `متصل بنجاح · النموذج المتاح: ${data.data[0].id}`
+            : `Connected · Available model: ${data.data[0].id}`
+        );
+      } else {
+        setLocalApiTestMsg(data.error?.message || `HTTP ${res.status}`);
+      }
+    } catch (err) {
+      setLocalApiTestMsg(err instanceof Error ? err.message : 'Test failed');
+    } finally {
+      setTestingLocalApi(false);
+    }
+  };
 
   const handleExportChats = () => {
     const json = exportConversationsJson();
@@ -450,6 +478,36 @@ export function SettingsPage() {
                 {lang === 'ar' ? 'تعيين المفتاح' : 'Set Key'}
               </button>
             </div>
+
+            {settings.voiceAndServer.localApiServerEnabled && (
+              <div className="space-y-2 rounded-xl border border-indigo-200 bg-indigo-50/60 p-3 text-xs dark:border-indigo-900/50 dark:bg-indigo-950/30">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-indigo-900 dark:text-indigo-200">
+                    {lang === 'ar' ? 'نقاط الاتصال الجاهزة:' : 'Active Endpoints:'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={testingLocalApi}
+                    onClick={() => void handleTestLocalApi()}
+                    className="min-h-[32px] rounded-lg bg-indigo-700 px-3 text-[11px] font-semibold text-white hover:bg-indigo-800 disabled:opacity-50"
+                  >
+                    {testingLocalApi
+                      ? lang === 'ar'
+                        ? 'جارٍ الاختبار...'
+                        : 'Testing...'
+                      : lang === 'ar'
+                        ? 'اختبار الخادم المحلي'
+                        : 'Test Local API'}
+                  </button>
+                </div>
+                <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300" dir="ltr">
+                  GET /v1/models · POST /v1/chat/completions
+                </div>
+                {localApiTestMsg && (
+                  <div className="font-medium text-teal-800 dark:text-teal-300">{localApiTestMsg}</div>
+                )}
+              </div>
+            )}
           </div>
         </section>
 

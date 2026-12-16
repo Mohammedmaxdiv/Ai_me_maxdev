@@ -1,4 +1,4 @@
-import { Wllama, LoggerWithoutDebug, type AssetsPathConfig } from '@wllama/wllama';
+import { CacheManager, Wllama, LoggerWithoutDebug, type AssetsPathConfig } from '@wllama/wllama';
 import type {
   BenchmarkRunRecord,
   ChatMessage,
@@ -7,14 +7,19 @@ import type {
   LocalModelEntry,
 } from '@/src/types';
 import { inspectGgufBlobHeader, type GgufParsedHeader } from '@/src/inference/ggufParser';
+import { smartModelStorageBackend } from '@/src/inference/modelCacheBackend';
+import { createSafBackedGgufBlob } from '@/src/services/safBridge';
 
 const WLLAMA_ASSETS: AssetsPathConfig = {
   default: '/wllama/wllama.wasm',
 };
 
+const MAX_PERSISTABLE_LOCAL_GGUF_BYTES = 512 * 1024 * 1024; // 512 MB cap for browser IndexedDB local file copy
+
 export interface LocalRuntimeState {
   status: 'idle' | 'downloading' | 'loading' | 'ready' | 'generating' | 'error';
   loadedModel: LocalModelEntry | null;
+  downloadingModelId: string | null;
   progressPercent: number | null;
   progressStage: string | null;
   error: string | null;
@@ -29,14 +34,17 @@ export interface LocalRuntimeState {
 
 class LocalLlamaRuntimeService {
   private wllama: Wllama | null = null;
+  private cacheManager: CacheManager | null = null;
   private localBlobsByModelId = new Map<string, Blob[]>();
   private draftBlobsByModelId = new Map<string, Blob>();
   private parsedHeaderByModelId = new Map<string, GgufParsedHeader>();
+  private activeDownloadAbort: AbortController | null = null;
   private listeners = new Set<(state: LocalRuntimeState) => void>();
 
   private state: LocalRuntimeState = {
     status: 'idle',
     loadedModel: null,
+    downloadingModelId: null,
     progressPercent: null,
     progressStage: null,
     error: null,
@@ -66,16 +74,25 @@ class LocalLlamaRuntimeService {
     }
   }
 
+  private ensureCacheManager(): CacheManager {
+    if (!this.cacheManager) {
+      this.cacheManager = new CacheManager([smartModelStorageBackend]);
+    }
+    return this.cacheManager;
+  }
+
   private ensureInstance(): Wllama {
     if (!this.wllama) {
+      const cacheManager = this.ensureCacheManager();
       this.wllama = new Wllama(WLLAMA_ASSETS, {
         suppressNativeLog: true,
         logger: LoggerWithoutDebug,
-        parallelDownloads: 3,
+        parallelDownloads: 2,
         allowOffline: true,
+        cacheManager,
       });
-      // Prefer local bundled WASM; compat CDN only used if browser lacks JSPI/SIMD
-      this.wllama.setCompat('default');
+      // Always serve compat WASM from local bundle so offline/mobile never touches external CDNs
+      this.wllama.setCompat({ wasm: '/wllama/wllama-compat.wasm' });
     }
     return this.wllama;
   }
@@ -83,6 +100,55 @@ class LocalLlamaRuntimeService {
   registerLocalBlobs(modelId: string, blobs: Blob[], header?: GgufParsedHeader) {
     this.localBlobsByModelId.set(modelId, blobs);
     if (header) this.parsedHeaderByModelId.set(modelId, header);
+  }
+
+  async persistLocalBlobs(modelId: string, blobs: Blob[]): Promise<boolean> {
+    const totalBytes = blobs.reduce((sum, b) => sum + b.size, 0);
+    if (totalBytes <= 0 || totalBytes > MAX_PERSISTABLE_LOCAL_GGUF_BYTES) {
+      return false;
+    }
+    try {
+      for (let i = 0; i < blobs.length; i++) {
+        const key = `local-gguf::${modelId}::${i}`;
+        await smartModelStorageBackend.write(key, blobs[i].stream() as ReadableStream<Uint8Array>);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async restoreLocalBlobs(model: LocalModelEntry): Promise<Blob[] | undefined> {
+    const inMemory = this.localBlobsByModelId.get(model.id);
+    if (inMemory && inMemory.length > 0) return inMemory;
+
+    if (model.safUri) {
+      const safBlob = createSafBackedGgufBlob(model.safUri, model.fileName, model.sizeBytes);
+      this.localBlobsByModelId.set(model.id, [safBlob]);
+      return [safBlob];
+    }
+
+    const shardCount = Math.max(1, model.shardCount || 1);
+    const restored: Blob[] = [];
+    for (let i = 0; i < shardCount; i++) {
+      const blob = await smartModelStorageBackend.read(`local-gguf::${model.id}::${i}`).catch(() => null);
+      if (!blob || blob.size === 0) {
+        return undefined;
+      }
+      restored.push(blob);
+    }
+    if (restored.length > 0) {
+      this.localBlobsByModelId.set(model.id, restored);
+      return restored;
+    }
+    return undefined;
+  }
+
+  async hasPersistedLocalBlobs(model: LocalModelEntry): Promise<boolean> {
+    if (this.localBlobsByModelId.has(model.id)) return true;
+    if (model.safUri) return true;
+    const size = await smartModelStorageBackend.getSize(`local-gguf::${model.id}::0`).catch(() => -1);
+    return size > 0;
   }
 
   registerDraftBlob(modelId: string, draftBlob: Blob) {
@@ -97,7 +163,7 @@ class LocalLlamaRuntimeService {
     return this.parsedHeaderByModelId.get(modelId);
   }
 
-  async inspectLocalFiles(files: File[]): Promise<GgufParsedHeader> {
+  async inspectLocalFiles(files: Blob[]): Promise<GgufParsedHeader> {
     if (files.length === 0) {
       throw new Error('لم يتم اختيار ملف GGUF.');
     }
@@ -126,52 +192,169 @@ class LocalLlamaRuntimeService {
     }
   }
 
+  cancelActiveDownload() {
+    if (this.activeDownloadAbort) {
+      this.activeDownloadAbort.abort();
+      this.activeDownloadAbort = null;
+    }
+  }
+
+  private async downloadViaServerProxy(
+    model: LocalModelEntry,
+    signal: AbortSignal,
+    onProgress?: (loaded: number, total: number) => void
+  ): Promise<void> {
+    if (!model.downloadUrl) {
+      throw new Error('Missing downloadUrl');
+    }
+    const cacheManager = this.ensureCacheManager();
+    const safeFileName = encodeURIComponent(model.fileName || 'model.gguf');
+    const proxyUrl = `/api/hf/download/${safeFileName}?url=${encodeURIComponent(model.downloadUrl)}`;
+
+    const response = await fetch(proxyUrl, { signal });
+    if (!response.ok || !response.body) {
+      throw new Error(`فشل تنزيل النموذج عبر الخادم: HTTP ${response.status}`);
+    }
+
+    const headerTotal = Number(response.headers.get('content-length') || '0');
+    const total = headerTotal > 0 ? headerTotal : model.sizeBytes || 0;
+    const etag = (response.headers.get('etag') || '').replace(/[^A-Za-z0-9]/g, '');
+    let loaded = 0;
+    let lastReportAt = 0;
+
+    const progressStream = new TransformStream<Uint8Array, Uint8Array>({
+      transform: (chunk, controller) => {
+        loaded += chunk.byteLength;
+        const now = Date.now();
+        if (now - lastReportAt > 100) {
+          lastReportAt = now;
+          const pct = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0;
+          this.setState({
+            status: 'downloading',
+            downloadingModelId: model.id,
+            progressPercent: pct,
+            progressStage: `${(loaded / (1024 * 1024)).toFixed(1)} MB / ${(total / (1024 * 1024)).toFixed(1)} MB`,
+          });
+          onProgress?.(loaded, total);
+        }
+        controller.enqueue(chunk);
+      },
+      flush: () => {
+        onProgress?.(loaded, total || loaded);
+      },
+    });
+
+    const fileKey = await cacheManager.getNameFromURL(model.downloadUrl);
+    await cacheManager.write(fileKey, response.body.pipeThrough(progressStream), {
+      originalURL: model.downloadUrl,
+      originalSize: total || loaded,
+      etag,
+    });
+  }
+
   async downloadHuggingFaceModel(
     model: LocalModelEntry,
-    onProgress?: (loaded: number, total: number) => void
+    onProgress?: (loaded: number, total: number) => void,
+    externalSignal?: AbortSignal
   ): Promise<void> {
     if (!model.downloadUrl) {
       throw new Error('رابط تنزيل GGUF غير متوفر لهذا النموذج.');
     }
     const wllama = this.ensureInstance();
+    const internalAbort = new AbortController();
+    this.activeDownloadAbort = internalAbort;
+    const onExternalAbort = () => internalAbort.abort();
+    externalSignal?.addEventListener('abort', onExternalAbort);
+
     this.setState({
       status: 'downloading',
+      downloadingModelId: model.id,
       progressPercent: 0,
       progressStage: `تنزيل ${model.name}`,
       error: null,
     });
 
     try {
-      await wllama.modelManager.downloadModel(model.downloadUrl, {
-        progressCallback: ({ loaded, total }) => {
-          const pct = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0;
-          this.setState({
-            status: 'downloading',
-            progressPercent: pct,
-            progressStage: `${(loaded / (1024 * 1024)).toFixed(1)} MB / ${(total / (1024 * 1024)).toFixed(1)} MB`,
-          });
-          onProgress?.(loaded, total);
-        },
-      });
+      let directSucceeded = false;
+      try {
+        await wllama.modelManager.downloadModel(model.downloadUrl, {
+          signal: internalAbort.signal,
+          connections: 2,
+          retries: 1,
+          progressCallback: ({ loaded, total }) => {
+            const effectiveTotal = total || model.sizeBytes || 0;
+            const pct = effectiveTotal > 0 ? Math.min(99, Math.round((loaded / effectiveTotal) * 100)) : 0;
+            this.setState({
+              status: 'downloading',
+              downloadingModelId: model.id,
+              progressPercent: pct,
+              progressStage: `${(loaded / (1024 * 1024)).toFixed(1)} MB / ${(effectiveTotal / (1024 * 1024)).toFixed(1)} MB`,
+            });
+            onProgress?.(loaded, effectiveTotal);
+          },
+        });
+        directSucceeded = true;
+      } catch (directErr) {
+        if (internalAbort.signal.aborted) {
+          throw directErr;
+        }
+        // Fallback transparently to same-origin streaming proxy for CORS/mobile WebView compatibility
+        await this.downloadViaServerProxy(model, internalAbort.signal, onProgress);
+        directSucceeded = true;
+      }
+
+      if (directSucceeded) {
+        this.setState({
+          status: this.state.loadedModel ? 'ready' : 'idle',
+          downloadingModelId: null,
+          progressPercent: null,
+          progressStage: null,
+        });
+      }
+    } catch (err) {
+      const isAbort =
+        internalAbort.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError');
+      if (isAbort) {
+        this.setState({
+          status: this.state.loadedModel ? 'ready' : 'idle',
+          downloadingModelId: null,
+          progressPercent: null,
+          progressStage: null,
+          error: null,
+        });
+        throw new DOMException('Download cancelled', 'AbortError');
+      }
+      const msg = err instanceof Error ? err.message : String(err);
       this.setState({
-        status: this.state.loadedModel ? 'ready' : 'idle',
+        status: 'error',
+        downloadingModelId: null,
+        error: msg,
         progressPercent: null,
         progressStage: null,
       });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.setState({ status: 'error', error: msg, progressPercent: null, progressStage: null });
       throw err;
+    } finally {
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+      if (this.activeDownloadAbort === internalAbort) {
+        this.activeDownloadAbort = null;
+      }
     }
   }
 
-  async removeCachedModel(downloadUrl?: string): Promise<void> {
+  async removeCachedModel(modelId: string, downloadUrl?: string, shardCount: number = 1): Promise<void> {
+    this.localBlobsByModelId.delete(modelId);
+    for (let i = 0; i < Math.max(1, shardCount); i++) {
+      await smartModelStorageBackend.delete(`local-gguf::${modelId}::${i}`).catch(() => {});
+    }
     if (!downloadUrl) return;
     try {
       const wllama = this.ensureInstance();
       const models = await wllama.modelManager.getModels({ includeInvalid: true });
       const found = models.find((m) => m.url === downloadUrl);
       if (found) await found.remove();
+      await wllama.modelManager.cacheManager.delete(downloadUrl).catch(() => {});
     } catch {
       // Ignore cache delete failure
     }
@@ -203,6 +386,7 @@ class LocalLlamaRuntimeService {
           ? 999
           : initConfig.nGpuLayers;
 
+    const draftBlob = this.draftBlobsByModelId.get(model.id);
     const loadParams = {
       n_ctx: initConfig.nCtx || 2048,
       n_threads: threads,
@@ -211,39 +395,49 @@ class LocalLlamaRuntimeService {
       cache_type_k: initConfig.kvCacheType,
       cache_type_v: initConfig.kvCacheType,
       flash_attn: initConfig.flashAttn,
-      moe_disk: initConfig.moeDiskStreaming,
+      moe_disk: initConfig.moeDiskStreaming || undefined,
       moe_cache_mib: initConfig.moeDiskStreaming ? 256 : undefined,
-      spec_draft_model: this.draftBlobsByModelId.get(model.id),
-      spec_type: this.draftBlobsByModelId.has(model.id) ? undefined : 'ngram-simple',
+      spec_draft_model: draftBlob,
+      spec_type: !draftBlob && initConfig.distributedStrategy === 'speculative_draft' ? ('ngram-simple' as const) : undefined,
       jinja: true,
     };
 
     try {
-      const localBlobs = this.localBlobsByModelId.get(model.id);
+      let localBlobs = await this.restoreLocalBlobs(model);
+
       if (localBlobs && localBlobs.length > 0) {
         this.setState({
           progressPercent: 35,
-          progressStage: 'تحميل الطبقات المطلوبة عبر File.slice...',
+          progressStage: 'تحميل الطبقات المطلوبة عبر File.slice / SAF...',
         });
         await wllama.loadModel(localBlobs, loadParams);
       } else if (model.downloadUrl) {
-        await wllama.loadModelFromUrl(
-          model.downloadUrl,
-          {
-            ...loadParams,
-            useCache: true,
-            progressCallback: ({ loaded, total }) => {
-              const pct = total > 0 ? Math.min(98, Math.round((loaded / total) * 100)) : 50;
-              this.setState({
-                progressPercent: pct,
-                progressStage: `${(loaded / (1024 * 1024)).toFixed(1)} MB / ${(total / (1024 * 1024)).toFixed(1)} MB`,
-              });
-            },
-          }
-        );
+        // Ensure model is cached cleanly (with automatic proxy fallback if direct CDN/HF fetch fails)
+        const existingCached = await wllama.modelManager.getModels();
+        const isAlreadyCached = existingCached.some((m) => m.url === model.downloadUrl);
+        if (!isAlreadyCached) {
+          await this.downloadHuggingFaceModel(model);
+        }
+        this.setState({
+          status: 'loading',
+          loadedModel: model,
+          progressPercent: 60,
+          progressStage: `تجهيز طبقات ${model.name}...`,
+        });
+        await wllama.loadModelFromUrl(model.downloadUrl, {
+          ...loadParams,
+          useCache: true,
+          progressCallback: ({ loaded, total }) => {
+            const pct = total > 0 ? Math.min(98, Math.round((loaded / total) * 100)) : 75;
+            this.setState({
+              progressPercent: pct,
+              progressStage: `${(loaded / (1024 * 1024)).toFixed(1)} MB / ${(total / (1024 * 1024)).toFixed(1)} MB`,
+            });
+          },
+        });
       } else {
         throw new Error(
-          'يرجى إعادة تحديد ملف .gguf من جهازك (المتصفح لا يحتفظ بمقبض الملف الخام بعد إعادة التشغيل لحماية الخصوصية، أو استخدم التحميل المباشر إلى OPFS).'
+          `يرجى إعادة تحديد ملف (${model.fileName}) من هاتفك لربطه بمحرك llama.cpp.`
         );
       }
 

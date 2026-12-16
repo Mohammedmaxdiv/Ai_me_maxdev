@@ -152,10 +152,22 @@ export async function searchHuggingFaceGgufModels(query: string): Promise<HfMode
   if (trimmed) {
     params.set('search', trimmed);
   }
-  const res = await fetch(`https://huggingface.co/api/models?${params.toString()}`);
-  if (!res.ok) {
-    throw new Error(`Hugging Face API error (${res.status})`);
+
+  let res: Response | null = null;
+  try {
+    res = await fetch(`https://huggingface.co/api/models?${params.toString()}`);
+  } catch {
+    res = null;
   }
+
+  if (!res || !res.ok) {
+    const proxyRes = await fetch(`/api/hf/search?q=${encodeURIComponent(trimmed)}`);
+    if (!proxyRes.ok) {
+      throw new Error(`Hugging Face API error (${proxyRes.status})`);
+    }
+    res = proxyRes;
+  }
+
   const items = (await res.json()) as Array<{
     id?: string;
     modelId?: string;
@@ -182,10 +194,21 @@ export async function searchHuggingFaceGgufModels(query: string): Promise<HfMode
 
 export async function listRepoGgufFiles(repoId: string): Promise<HfGgufFileCandidate[]> {
   const cleanRepo = repoId.replace(/^https?:\/\/huggingface\.co\//, '').replace(/\/+$/, '');
-  const res = await fetch(`https://huggingface.co/api/models/${cleanRepo}/tree/main`);
-  if (!res.ok) {
-    throw new Error(`تعذر جلب ملفات المستودع (${res.status})`);
+  let res: Response | null = null;
+  try {
+    res = await fetch(`https://huggingface.co/api/models/${cleanRepo}/tree/main`);
+  } catch {
+    res = null;
   }
+
+  if (!res || !res.ok) {
+    const proxyRes = await fetch(`/api/hf/tree?repo=${encodeURIComponent(cleanRepo)}`);
+    if (!proxyRes.ok) {
+      throw new Error(`تعذر جلب ملفات المستودع (${proxyRes.status})`);
+    }
+    res = proxyRes;
+  }
+
   const entries = (await res.json()) as Array<{
     type?: string;
     path?: string;

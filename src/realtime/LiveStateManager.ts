@@ -52,6 +52,7 @@ class LiveClusterClient {
   private localNodeId = this.loadOrCreateNodeId();
   private localDeviceName = this.detectDeviceName();
   private workerConsent = false;
+  private localApiServingEnabled = false;
   private peerToken: string | null = null;
 
   private pendingTaskWaiters = new Map<
@@ -118,6 +119,10 @@ class LiveClusterClient {
       type: 'node:telemetry',
       consentGranted: granted,
     });
+  }
+
+  setLocalApiServingEnabled(enabled: boolean) {
+    this.localApiServingEnabled = enabled;
   }
 
   setDeviceName(name: string) {
@@ -413,10 +418,14 @@ class LiveClusterClient {
       return;
     }
 
-    if (type === 'task:assign' && msg.task && this.workerConsent) {
+    if (type === 'task:assign' && msg.task) {
       const task = msg.task as ClusterTask;
       const payload = (msg.payload as Record<string, unknown>) || {};
-      void this.executeAssignedWorkerTask(task, payload);
+      const allowedByLocalApi =
+        this.localApiServingEnabled && payload.source === 'local_openai_api';
+      if (this.workerConsent || allowedByLocalApi) {
+        void this.executeAssignedWorkerTask(task, payload);
+      }
     }
   }
 
@@ -431,13 +440,47 @@ class LiveClusterClient {
       let resultSummary = '';
       if (task.kind === 'llama_chunk_eval') {
         if (!localLlamaRuntime.isLoaded()) {
-          throw new Error('لم يُحمّل نموذج GGUF محلي على هذا الجهاز المساعد بعد.');
+          throw new Error('لم يُحمّل نموذج GGUF محلي على هذا الجهاز بعد.');
         }
-        const chunkText = String(payload.chunkText || '');
-        const question = String(payload.question || 'لخّص النقاط الأساسية.');
-        const prompt = `Summarize this document excerpt accurately in relation to the user request.\nUser request: ${question}\nExcerpt (${String(payload.fileName || 'file')}):\n${chunkText}\n\nConcise summary:`;
-        const res = await localLlamaRuntime.completeRaw({ prompt, maxTokens: 220, temperature: 0.2 });
-        resultSummary = res.text.trim();
+        if (payload.source === 'local_openai_api' && Array.isArray(payload.messages)) {
+          const ctrl = new AbortController();
+          const msgs = (payload.messages as Array<{ role?: string; content?: string }>).map((m, idx) => ({
+            id: `oai-${idx}`,
+            conversationId: 'local-api',
+            role: (m.role === 'assistant' || m.role === 'system' ? m.role : 'user') as
+              | 'user'
+              | 'assistant'
+              | 'system',
+            content: String(m.content || ''),
+            createdAt: Date.now(),
+          }));
+          let fullReply = '';
+          for await (const chunk of localLlamaRuntime.streamChat({
+            messages: msgs,
+            genConfig: {
+              temperature: 0.7,
+              topP: 0.9,
+              topK: 40,
+              minP: 0.05,
+              repeatPenalty: 1.1,
+              maxTokens: Number(payload.maxTokens || 256),
+            },
+            signal: ctrl.signal,
+          })) {
+            fullReply += chunk.text;
+          }
+          resultSummary = fullReply.trim();
+        } else {
+          const chunkText = String(payload.chunkText || '');
+          const question = String(payload.question || 'لخّص النقاط الأساسية.');
+          const prompt = `Summarize this document excerpt accurately in relation to the user request.\nUser request: ${question}\nExcerpt (${String(payload.fileName || 'file')}):\n${chunkText}\n\nConcise summary:`;
+          const res = await localLlamaRuntime.completeRaw({
+            prompt,
+            maxTokens: Number(payload.maxTokens || 220),
+            temperature: 0.2,
+          });
+          resultSummary = res.text.trim();
+        }
       } else if (task.kind === 'llama_spec_draft') {
         if (!localLlamaRuntime.isLoaded()) {
           throw new Error('لم يُحمّل نموذج Draft GGUF على هذا الجهاز المساعد.');

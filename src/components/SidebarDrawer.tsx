@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAppStore } from '@/src/stores/useAppStore';
+import { AetherLogoMark } from '@/src/components/BrandLogos';
 import type { AppPage } from '@/src/types';
 import { t } from '@/src/utils/i18n';
 
@@ -74,9 +75,12 @@ export function SidebarDrawer() {
       >
         {/* Header */}
         <div className="flex h-14 shrink-0 items-center justify-between border-b border-slate-200 px-4 dark:border-slate-800">
-          <span className="text-base font-bold tracking-tight text-slate-900 dark:text-white">
-            {t(lang, 'appName')}
-          </span>
+          <div className="flex items-center gap-2.5">
+            <AetherLogoMark size={26} />
+            <span className="text-base font-bold tracking-tight text-slate-900 dark:text-white">
+              {t(lang, 'appName')}
+            </span>
+          </div>
           <button
             type="button"
             onClick={() => setSidebarOpen(false)}

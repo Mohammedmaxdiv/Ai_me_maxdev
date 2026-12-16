@@ -41,6 +41,7 @@ import { extractUiBlocksFromMarkdown } from '@/src/interactive/schemas/protocol'
 import { CURATED_LOCAL_CATALOG, detectFamilyFromName, extractQuantLabel } from '@/src/services/huggingFaceService';
 import { localLlamaRuntime } from '@/src/inference/LocalLlamaRuntime';
 import { resolveSpeechLanguage, speakText } from '@/src/services/voiceService';
+import { notificationManager } from '@/src/notifications/NotificationManager';
 
 export const DEFAULT_LLAMA_INIT: LlamaInitConfig = {
   hardwareBackend: 'auto',
@@ -172,9 +173,10 @@ interface AppState {
   setTheme: (theme: AppTheme) => Promise<void>;
 
   // Local GGUF Models & Benchmarking
-  importLocalGgufFiles: (rawFiles: File[]) => Promise<LocalModelEntry | null>;
+  importLocalGgufFiles: (rawFiles: Blob[], opts?: { safUri?: string; names?: string[] }) => Promise<LocalModelEntry | null>;
   addCatalogOrHfModel: (entry: LocalModelEntry) => Promise<void>;
   downloadHfModel: (model: LocalModelEntry) => Promise<void>;
+  cancelDownloadHfModel: () => void;
   loadLocalModel: (model: LocalModelEntry) => Promise<void>;
   unloadLocalModel: () => Promise<void>;
   deleteLocalModel: (modelId: string) => Promise<void>;
@@ -237,14 +239,41 @@ function applyDocumentPreferences(settings: AppSettings) {
 }
 
 async function syncLocalApiServerConfig(settings: AppSettings, activeModelId?: string) {
+  const { localApiServerEnabled, localApiAllowLan, localApiKey, localApiPort } = settings.voiceAndServer;
+  liveClusterClient.setLocalApiServingEnabled(localApiServerEnabled);
+
+  if (typeof window !== 'undefined') {
+    const cap = (window as unknown as {
+      Capacitor?: {
+        isNativePlatform?: () => boolean;
+        Plugins?: {
+          AetherLlama?: {
+            startLocalOpenAIServer: (opts: { port: number; allowLan: boolean }) => Promise<unknown>;
+            stopLocalOpenAIServer: () => Promise<unknown>;
+          };
+        };
+      };
+    }).Capacitor;
+    if (cap?.isNativePlatform?.() && cap.Plugins?.AetherLlama) {
+      if (localApiServerEnabled) {
+        void cap.Plugins.AetherLlama.startLocalOpenAIServer({
+          port: localApiPort || 8080,
+          allowLan: localApiAllowLan,
+        }).catch(() => {});
+      } else {
+        void cap.Plugins.AetherLlama.stopLocalOpenAIServer().catch(() => {});
+      }
+    }
+  }
+
   try {
     await fetch('/api/local-server/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        enabled: settings.voiceAndServer.localApiServerEnabled,
-        allowLan: settings.voiceAndServer.localApiAllowLan,
-        apiKey: settings.voiceAndServer.localApiKey,
+        enabled: localApiServerEnabled,
+        allowLan: localApiAllowLan,
+        apiKey: localApiKey,
         activeModelId: activeModelId || settings.defaultModelId,
       }),
     });
@@ -319,11 +348,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     for (const custom of savedLocalModels) {
       const existing = byId.get(custom.id);
+      let isReady = Boolean(custom.downloadUrl && cachedUrls.has(custom.downloadUrl));
+      if (custom.sourceKind === 'local_file') {
+        isReady = await localLlamaRuntime.hasPersistedLocalBlobs(custom);
+      }
       byId.set(custom.id, {
         ...(existing ?? {}),
         ...custom,
-        isDownloaded:
-          custom.isDownloaded || Boolean(custom.downloadUrl && cachedUrls.has(custom.downloadUrl)),
+        isDownloaded: isReady,
       });
     }
 
@@ -416,13 +448,25 @@ export const useAppStore = create<AppState>((set, get) => ({
     await get().updateSettings({ theme });
   },
 
-  async importLocalGgufFiles(rawFiles) {
+  async importLocalGgufFiles(rawFiles, opts) {
     if (rawFiles.length === 0) return null;
-    const sorted = [...rawFiles].sort((a, b) => a.name.localeCompare(b.name));
-    const header = await localLlamaRuntime.inspectLocalFiles(sorted);
-    const totalSize = sorted.reduce((sum, f) => sum + f.size, 0);
-    const cleanBaseName = sorted[0].name.replace(/-\d+-of-\d+\.gguf$/i, '.gguf');
-    const modelId = `local-${cleanBaseName.replace(/[^a-zA-Z0-9._-]/g, '_')}-${sorted[0].size}`;
+    const getName = (b: Blob, idx: number) =>
+      opts?.names?.[idx] || ('name' in b && typeof (b as File).name === 'string' ? (b as File).name : `model-${idx}.gguf`);
+
+    const named = rawFiles.map((blob, idx) => ({ blob, name: getName(blob, idx) }));
+    named.sort((a, b) => a.name.localeCompare(b.name));
+    const sortedBlobs = named.map((x) => x.blob);
+    const firstName = named[0].name;
+
+    const header = await localLlamaRuntime.inspectLocalFiles(sortedBlobs);
+    const totalSize = sortedBlobs.reduce((sum, f) => sum + f.size, 0);
+    const cleanBaseName = firstName.replace(/-\d+-of-\d+\.gguf$/i, '.gguf');
+    const modelId = `local-${cleanBaseName.replace(/[^a-zA-Z0-9._-]/g, '_')}-${sortedBlobs[0].size}`;
+
+    const lang = get().settings.language;
+    const persisted = opts?.safUri
+      ? false
+      : await localLlamaRuntime.persistLocalBlobs(modelId, sortedBlobs);
 
     const entry: LocalModelEntry = {
       id: modelId,
@@ -437,17 +481,27 @@ export const useAppStore = create<AppState>((set, get) => ({
       contextLength: header.contextLength ?? undefined,
       embeddingLength: header.embeddingLength ?? undefined,
       isDownloaded: true,
-      localFileRef: 'picker_handle',
-      shardCount: sorted.length,
+      localFileRef: opts?.safUri ? 'saf_uri' : persisted ? 'indexeddb' : 'picker_handle',
+      safUri: opts?.safUri,
+      shardCount: sortedBlobs.length,
       descriptionAr: `ملف محلي على جهازك (${header.architecture ?? 'gguf'} · ${header.layerCount ?? '?'} طبقة)`,
       descriptionEn: `Local GGUF on device (${header.architecture ?? 'gguf'} · ${header.layerCount ?? '?'} layers)`,
       createdAt: Date.now(),
     };
 
-    localLlamaRuntime.registerLocalBlobs(entry.id, sorted, header);
+    localLlamaRuntime.registerLocalBlobs(entry.id, sortedBlobs, header);
     await dbStorage.saveLocalModel(entry);
     const updatedList = [entry, ...get().localModels.filter((m) => m.id !== entry.id)];
     set({ localModels: updatedList });
+    notificationManager.notify({
+      level: 'success',
+      title: lang === 'ar' ? `تمت إضافة النموذج المحلي: ${entry.name}` : `Added local model: ${entry.name}`,
+      message: persisted
+        ? (lang === 'ar' ? 'تم حفظ نسخة محلية للتشغيل المباشر لاحقاً.' : 'Saved locally for offline loading.')
+        : opts?.safUri
+          ? (lang === 'ar' ? 'مرتبط عبر SAF FileChannel لقراءة الأجزاء المطلوبة فقط.' : 'Linked via Android SAF FileChannel.')
+          : undefined,
+    });
     return entry;
   },
 
@@ -457,36 +511,69 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ localModels: next });
   },
 
+  cancelDownloadHfModel() {
+    localLlamaRuntime.cancelActiveDownload();
+  },
+
   async downloadHfModel(model) {
     const lang = get().settings.language;
+    const downloadAbort = new AbortController();
     const task = taskManager.createTask({
       kind: 'model_process',
       name: lang === 'ar' ? `تنزيل نموذج GGUF: ${model.name}` : `Download GGUF: ${model.name}`,
-      cancellable: false,
+      cancellable: true,
+      onCancel: () => {
+        downloadAbort.abort();
+        localLlamaRuntime.cancelActiveDownload();
+      },
     });
 
     try {
-      await localLlamaRuntime.downloadHuggingFaceModel(model, (loaded, total) => {
-        if (total > 0) {
-          taskManager.setProgress(task.taskId, Math.round((loaded / total) * 100), model.fileName);
-        }
-      });
+      await localLlamaRuntime.downloadHuggingFaceModel(
+        model,
+        (loaded, total) => {
+          if (total > 0) {
+            taskManager.setProgress(task.taskId, Math.round((loaded / total) * 100), model.fileName);
+          }
+        },
+        downloadAbort.signal
+      );
 
       const updated: LocalModelEntry = {
         ...model,
         isDownloaded: true,
-        localFileRef: 'opfs',
+        localFileRef: 'indexeddb',
       };
       await dbStorage.saveLocalModel(updated);
       set({
         localModels: get().localModels.map((m) => (m.id === updated.id ? updated : m)),
       });
-      taskManager.completeTask(
-        task.taskId,
-        lang === 'ar' ? `تم تنزيل ${model.name} إلى التخزين المحلي بنجاح.` : `Downloaded ${model.name} to local OPFS cache.`
-      );
+      const doneMsg =
+        lang === 'ar'
+          ? `تم تنزيل ${model.name} إلى التخزين المحلي بنجاح.`
+          : `Downloaded ${model.name} to local cache.`;
+      taskManager.completeTask(task.taskId, doneMsg);
+      notificationManager.notify({
+        level: 'success',
+        title: doneMsg,
+      });
     } catch (err) {
-      taskManager.failTask(task.taskId, err instanceof Error ? err.message : 'Download failed');
+      const isAbort = err instanceof DOMException && err.name === 'AbortError';
+      if (isAbort) {
+        void taskManager.cancelTask(task.taskId);
+        notificationManager.notify({
+          level: 'info',
+          title: lang === 'ar' ? `تم إلغاء تنزيل ${model.name}` : `Cancelled download: ${model.name}`,
+        });
+        return;
+      }
+      const errMsg = err instanceof Error ? err.message : 'Download failed';
+      taskManager.failTask(task.taskId, errMsg);
+      notificationManager.notify({
+        level: 'error',
+        title: lang === 'ar' ? `تعذر تنزيل ${model.name}` : `Failed to download ${model.name}`,
+        message: errMsg,
+      });
       throw err;
     }
   },
@@ -516,8 +603,18 @@ export const useAppStore = create<AppState>((set, get) => ({
         set({ activePage: 'chat', sidebarOpen: false });
       }
       taskManager.completeTask(task.taskId);
+      notificationManager.notify({
+        level: 'success',
+        title: lang === 'ar' ? `تم تشغيل النموذج: ${updated.name}` : `Loaded model: ${updated.name}`,
+      });
     } catch (err) {
-      taskManager.failTask(task.taskId, err instanceof Error ? err.message : 'Load failed');
+      const errMsg = err instanceof Error ? err.message : 'Load failed';
+      taskManager.failTask(task.taskId, errMsg);
+      notificationManager.notify({
+        level: 'error',
+        title: lang === 'ar' ? 'تعذر تشغيل النموذج المحلي' : 'Failed to load local model',
+        message: errMsg,
+      });
       throw err;
     }
   },
@@ -533,7 +630,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (localLlamaRuntime.isLoaded(modelId)) {
       await localLlamaRuntime.unloadModel();
     }
-    await localLlamaRuntime.removeCachedModel(target.downloadUrl);
+    await localLlamaRuntime.removeCachedModel(target.id, target.downloadUrl, target.shardCount);
 
     if (target.isCatalogPreset) {
       const reset: LocalModelEntry = { ...target, isDownloaded: false };

@@ -31,8 +31,20 @@ export function VoiceHandsFreeModal({ open, onClose }: VoiceHandsFreeModalProps)
   const [transcript, setTranscript] = useState('');
   const [replyPreview, setReplyPreview] = useState('');
   const [muted, setMuted] = useState(false);
+  const [continuousLoop, setContinuousLoop] = useState(true);
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const activeRef = useRef(false);
+  const continuousRef = useRef(true);
+  const mutedRef = useRef(false);
+  const loopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    continuousRef.current = continuousLoop;
+  }, [continuousLoop]);
+
+  useEffect(() => {
+    mutedRef.current = muted;
+  }, [muted]);
 
   const activeConv = conversations.find((c) => c.id === activeConversationId);
   const currentModelName = activeConv?.modelId ?? settings.defaultModelId;
@@ -40,6 +52,10 @@ export function VoiceHandsFreeModal({ open, onClose }: VoiceHandsFreeModalProps)
 
   const runVoiceCycle = useCallback(async () => {
     if (!activeRef.current) return;
+    if (loopTimerRef.current) {
+      clearTimeout(loopTimerRef.current);
+      loopTimerRef.current = null;
+    }
     if (!isSpeechRecognitionSupported()) {
       setPhase('error');
       setErrMsg(
@@ -71,11 +87,20 @@ export function VoiceHandsFreeModal({ open, onClose }: VoiceHandsFreeModalProps)
       const answer = lastAssistant?.content?.trim() || '';
       setReplyPreview(answer);
 
-      if (answer && !muted) {
+      if (answer && !mutedRef.current) {
         setPhase('speaking');
         await speakText(answer, { language: spokenLang, rate: 1.0 });
       }
-      if (activeRef.current) {
+      if (!activeRef.current) return;
+
+      if (continuousRef.current) {
+        setPhase('idle');
+        loopTimerRef.current = setTimeout(() => {
+          if (activeRef.current) {
+            void runVoiceCycle();
+          }
+        }, 350);
+      } else {
         setPhase('idle');
       }
     } catch (err) {
@@ -83,7 +108,7 @@ export function VoiceHandsFreeModal({ open, onClose }: VoiceHandsFreeModalProps)
       setPhase('error');
       setErrMsg(err instanceof Error ? err.message : 'Voice session error');
     }
-  }, [lang, muted, sendMessage, spokenLang]);
+  }, [lang, sendMessage, spokenLang]);
 
   useEffect(() => {
     if (open) {
@@ -91,11 +116,19 @@ export function VoiceHandsFreeModal({ open, onClose }: VoiceHandsFreeModalProps)
       void runVoiceCycle();
     } else {
       activeRef.current = false;
+      if (loopTimerRef.current) {
+        clearTimeout(loopTimerRef.current);
+        loopTimerRef.current = null;
+      }
       stopSpeaking();
       setPhase('idle');
     }
     return () => {
       activeRef.current = false;
+      if (loopTimerRef.current) {
+        clearTimeout(loopTimerRef.current);
+        loopTimerRef.current = null;
+      }
       stopSpeaking();
     };
   }, [open, runVoiceCycle]);
@@ -122,21 +155,40 @@ export function VoiceHandsFreeModal({ open, onClose }: VoiceHandsFreeModalProps)
             {currentModelName}
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            if (muted) {
-              setMuted(false);
-            } else {
-              stopSpeaking();
-              setMuted(true);
-            }
-          }}
-          className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full bg-slate-800 text-slate-200 hover:bg-slate-700"
-          aria-label="Toggle Mute"
-        >
-          {muted ? <VolumeX className="h-5 w-5 text-rose-400" /> : <Volume2 className="h-5 w-5 text-teal-400" />}
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setContinuousLoop((v) => !v)}
+            className={`min-h-[40px] rounded-full px-3 text-xs font-semibold transition ${
+              continuousLoop
+                ? 'bg-teal-700 text-white'
+                : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+            }`}
+          >
+            {continuousLoop
+              ? lang === 'ar'
+                ? 'تلقائي مستمر'
+                : 'Auto Loop'
+              : lang === 'ar'
+                ? 'يدوي'
+                : 'Manual'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (muted) {
+                setMuted(false);
+              } else {
+                stopSpeaking();
+                setMuted(true);
+              }
+            }}
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full bg-slate-800 text-slate-200 hover:bg-slate-700"
+            aria-label="Toggle Mute"
+          >
+            {muted ? <VolumeX className="h-5 w-5 text-rose-400" /> : <Volume2 className="h-5 w-5 text-teal-400" />}
+          </button>
+        </div>
       </div>
 
       {/* Animated Center Mascot */}

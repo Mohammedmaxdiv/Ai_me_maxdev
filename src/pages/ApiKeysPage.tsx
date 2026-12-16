@@ -13,6 +13,7 @@ import {
 import { useAppStore } from '@/src/stores/useAppStore';
 import type { ApiKeyEntry, KeyStatus, ProviderId } from '@/src/types';
 import { secureKeyStorage } from '@/src/storage/secureStorage';
+import { ProviderLogo } from '@/src/components/BrandLogos';
 import { t } from '@/src/utils/i18n';
 
 export function ApiKeysPage() {
@@ -245,7 +246,8 @@ export function ApiKeysPage() {
               key={pid}
               className="overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/70"
             >
-              <div className="border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+              <div className="flex items-center gap-2.5 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+                <ProviderLogo providerId={pid} size={20} />
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
                   {pid === 'gemini' ? 'Google Gemini' : 'Grok / xAI'}
                 </h3>

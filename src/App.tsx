@@ -3,6 +3,8 @@ import { useAppStore } from '@/src/stores/useAppStore';
 import { TopBar } from '@/src/components/TopBar';
 import { SidebarDrawer } from '@/src/components/SidebarDrawer';
 import { VoiceHandsFreeModal } from '@/src/components/VoiceHandsFreeModal';
+import { ToastViewport } from '@/src/components/ToastViewport';
+import { AetherLogoMark } from '@/src/components/BrandLogos';
 import { ChatPage } from '@/src/pages/ChatPage';
 import { ChatsPage } from '@/src/pages/ChatsPage';
 import { ModelsPage } from '@/src/pages/ModelsPage';
@@ -28,8 +30,9 @@ export default function App() {
 
   if (!initialized) {
     return (
-      <div className="flex h-dvh items-center justify-center bg-slate-50 dark:bg-[#0B0F17]">
-        <div className="text-sm font-medium text-slate-600 dark:text-slate-300">
+      <div className="flex h-dvh flex-col items-center justify-center gap-3 bg-slate-50 dark:bg-[#0B0F17]">
+        <AetherLogoMark size={52} />
+        <div className="text-sm font-bold tracking-tight text-slate-700 dark:text-slate-200">
           AetherNet AI
         </div>
       </div>
@@ -43,6 +46,7 @@ export default function App() {
         onOpenGenerationSettings={() => setGenDrawerOpen(true)}
       />
       <SidebarDrawer />
+      <ToastViewport />
 
       {activePage === 'chat' && (
         <ChatPage
