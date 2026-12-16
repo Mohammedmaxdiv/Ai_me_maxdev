@@ -1,6 +1,5 @@
 import type {
   ClusterEventEntry,
-  ClusterNode,
   ClusterServerState,
   ClusterTask,
   LocalResourceSnapshot,
@@ -8,6 +7,7 @@ import type {
 } from '@/src/cluster/types';
 import { eventBus } from '@/src/realtime/EventBus';
 import { notificationManager } from '@/src/notifications/NotificationManager';
+import { localLlamaRuntime } from '@/src/inference/LocalLlamaRuntime';
 
 interface NativeTelemetryPlugin {
   getDeviceTelemetry(): Promise<LocalResourceSnapshot>;
@@ -20,11 +20,25 @@ interface NativeLanPlugin {
   stopAll(): Promise<{ stopped: boolean }>;
 }
 
+interface NativeLlamaPlugin {
+  getNativeLlamaCapabilities(): Promise<{
+    nativeLlamaLoaded: boolean;
+    abi: string;
+    supportsVulkan: boolean;
+    rpcSupported: boolean;
+    rpcPort: number | null;
+  }>;
+  readSafFileSlice(options: { uri: string; offset: number; length: number }): Promise<{ base64: string; bytesRead: number }>;
+  startLocalOpenAIServer(options: { port: number; allowLan: boolean }): Promise<{ running: boolean; port: number }>;
+  stopLocalOpenAIServer(): Promise<{ running: boolean }>;
+}
+
 interface CapacitorPluginsGlobal {
   isNativePlatform?: () => boolean;
   Plugins?: {
     AetherDeviceTelemetry?: NativeTelemetryPlugin;
     AetherLanCluster?: NativeLanPlugin;
+    AetherLlama?: NativeLlamaPlugin;
   };
 }
 
@@ -39,6 +53,14 @@ class LiveClusterClient {
   private localDeviceName = this.detectDeviceName();
   private workerConsent = false;
   private peerToken: string | null = null;
+
+  private pendingTaskWaiters = new Map<
+    string,
+    {
+      resolve: (res: { ok: boolean; resultSummary?: string; error?: string }) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
 
   private state: ClusterServerState = {
     running: false,
@@ -55,7 +77,10 @@ class LiveClusterClient {
     if (typeof localStorage !== 'undefined') {
       const saved = localStorage.getItem('aethernet_node_id');
       if (saved) return saved;
-      const created = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `node-${Date.now()}`;
+      const created =
+        typeof crypto !== 'undefined' && crypto.randomUUID
+          ? crypto.randomUUID()
+          : `node-${Date.now()}`;
       try {
         localStorage.setItem('aethernet_node_id', created);
       } catch {}
@@ -108,16 +133,36 @@ class LiveClusterClient {
   }
 
   async sampleLocalResources(): Promise<LocalResourceSnapshot> {
-    const cap = (typeof window !== 'undefined'
-      ? (window as unknown as { Capacitor?: CapacitorPluginsGlobal }).Capacitor
-      : undefined);
+    const cap =
+      typeof window !== 'undefined'
+        ? (window as unknown as { Capacitor?: CapacitorPluginsGlobal }).Capacitor
+        : undefined;
 
-    // 1. Try real Android native plugin if running inside Capacitor Android APK
+    const llamaState = localLlamaRuntime.getState();
+    const extraCapabilities = {
+      llamaWasmSupported: typeof WebAssembly !== 'undefined',
+      webGpuSupported: typeof navigator !== 'undefined' && 'gpu' in navigator,
+      nativeLlamaLoaded: false,
+      nativeRpcPort: null as number | null,
+      loadedLocalModelName: llamaState.loadedModel?.name ?? null,
+    };
+
+    if (cap?.isNativePlatform?.() && cap.Plugins?.AetherLlama) {
+      try {
+        const llamaCap = await cap.Plugins.AetherLlama.getNativeLlamaCapabilities();
+        extraCapabilities.nativeLlamaLoaded = Boolean(llamaCap.nativeLlamaLoaded);
+        extraCapabilities.nativeRpcPort = llamaCap.rpcPort ?? null;
+      } catch {
+        // Optional native plugin unavailable
+      }
+    }
+
     if (cap?.isNativePlatform?.() && cap.Plugins?.AetherDeviceTelemetry) {
       try {
         const native = await cap.Plugins.AetherDeviceTelemetry.getDeviceTelemetry();
         return {
           ...native,
+          ...extraCapabilities,
           timestamp: Date.now(),
         };
       } catch {
@@ -125,12 +170,14 @@ class LiveClusterClient {
       }
     }
 
-    // 2. Standard Web/Browser telemetry (strictly real measurements, null for unavailable)
-    const nav = typeof navigator !== 'undefined' ? (navigator as Navigator & {
-      deviceMemory?: number;
-      hardwareConcurrency?: number;
-      getBattery?: () => Promise<{ level: number; charging: boolean }>;
-    }) : undefined;
+    const nav =
+      typeof navigator !== 'undefined'
+        ? (navigator as Navigator & {
+            deviceMemory?: number;
+            hardwareConcurrency?: number;
+            getBattery?: () => Promise<{ level: number; charging: boolean }>;
+          })
+        : undefined;
 
     let batteryLevelPercent: number | null = null;
     let batteryCharging: boolean | null = null;
@@ -145,9 +192,10 @@ class LiveClusterClient {
       }
     }
 
-    const perfMem = typeof performance !== 'undefined' && 'memory' in performance
-      ? (performance as unknown as { memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number } }).memory
-      : undefined;
+    const perfMem =
+      typeof performance !== 'undefined' && 'memory' in performance
+        ? (performance as unknown as { memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number } }).memory
+        : undefined;
 
     return {
       timestamp: Date.now(),
@@ -165,14 +213,19 @@ class LiveClusterClient {
       thermalStatusLabel: null,
       wifiIpAddress: null,
       platformLabel: typeof navigator !== 'undefined' ? navigator.platform || 'Web' : 'Unknown',
+      ...extraCapabilities,
     };
   }
 
   getNetworkSnapshot(): NetworkSnapshot {
-    const nav = typeof navigator !== 'undefined' ? (navigator as Navigator & {
-      connection?: { effectiveType?: string; downlink?: number; rtt?: number };
-    }) : undefined;
-    const isNative = typeof window !== 'undefined' &&
+    const nav =
+      typeof navigator !== 'undefined'
+        ? (navigator as Navigator & {
+            connection?: { effectiveType?: string; downlink?: number; rtt?: number };
+          })
+        : undefined;
+    const isNative =
+      typeof window !== 'undefined' &&
       Boolean((window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.());
 
     return {
@@ -208,6 +261,7 @@ class LiveClusterClient {
 
       const resources = await this.sampleLocalResources();
       const network = this.getNetworkSnapshot();
+      const llamaState = localLlamaRuntime.getState();
       this.sendJson({
         type: 'node:hello',
         nodeId: this.localNodeId,
@@ -216,6 +270,8 @@ class LiveClusterClient {
         resources,
         network,
         consentGranted: this.workerConsent,
+        loadedModelId: llamaState.loadedModel?.id ?? null,
+        measuredTokensPerSec: llamaState.lastDecodeTokPerSec ?? null,
       });
 
       this.startTelemetryHeartbeat();
@@ -237,9 +293,7 @@ class LiveClusterClient {
       }
     };
 
-    this.ws.onerror = () => {
-      // Browser handles close event next
-    };
+    this.ws.onerror = () => {};
   }
 
   private scheduleReconnect() {
@@ -278,10 +332,13 @@ class LiveClusterClient {
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
         const resources = await this.sampleLocalResources();
         const network = this.getNetworkSnapshot();
+        const llamaState = localLlamaRuntime.getState();
         this.sendJson({
           type: 'node:telemetry',
           resources,
           network,
+          loadedModelId: llamaState.loadedModel?.id ?? null,
+          measuredTokensPerSec: llamaState.lastDecodeTokPerSec ?? null,
         });
       }
     }, 12_000);
@@ -294,16 +351,32 @@ class LiveClusterClient {
     }
   }
 
+  private resolveWaiter(task: ClusterTask) {
+    const waiter = this.pendingTaskWaiters.get(task.taskId);
+    if (!waiter) return;
+    if (task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled') {
+      clearTimeout(waiter.timer);
+      this.pendingTaskWaiters.delete(task.taskId);
+      waiter.resolve({
+        ok: task.status === 'completed',
+        resultSummary: task.resultSummary,
+        error: task.error,
+      });
+    }
+  }
+
   private async handleServerMessage(msg: Record<string, unknown>) {
     const type = String(msg.type || '');
 
     if (type === 'cluster:state' && msg.state) {
       this.state = msg.state as ClusterServerState;
-      // Mark local node properly
       this.state.nodes = this.state.nodes.map((n) => ({
         ...n,
         isLocalDevice: n.nodeId === this.localNodeId,
       }));
+      for (const task of this.state.tasks) {
+        this.resolveWaiter(task);
+      }
       eventBus.emit('cluster:state', this.state);
       return;
     }
@@ -318,6 +391,7 @@ class LiveClusterClient {
     if (type === 'cluster:task_updated' && msg.task) {
       const task = msg.task as ClusterTask;
       this.state.tasks = [task, ...this.state.tasks.filter((t) => t.taskId !== task.taskId)];
+      this.resolveWaiter(task);
       eventBus.emit('cluster:task_updated', task);
       return;
     }
@@ -339,7 +413,6 @@ class LiveClusterClient {
       return;
     }
 
-    // Worker runtime execution handling (real local task compute)
     if (type === 'task:assign' && msg.task && this.workerConsent) {
       const task = msg.task as ClusterTask;
       const payload = (msg.payload as Record<string, unknown>) || {};
@@ -351,12 +424,42 @@ class LiveClusterClient {
     this.sendJson({
       type: 'task:worker_progress',
       taskId: task.taskId,
-      progressPercent: 30,
+      progressPercent: 25,
     });
 
     try {
       let resultSummary = '';
-      if (task.kind === 'hash_sha256') {
+      if (task.kind === 'llama_chunk_eval') {
+        if (!localLlamaRuntime.isLoaded()) {
+          throw new Error('لم يُحمّل نموذج GGUF محلي على هذا الجهاز المساعد بعد.');
+        }
+        const chunkText = String(payload.chunkText || '');
+        const question = String(payload.question || 'لخّص النقاط الأساسية.');
+        const prompt = `Summarize this document excerpt accurately in relation to the user request.\nUser request: ${question}\nExcerpt (${String(payload.fileName || 'file')}):\n${chunkText}\n\nConcise summary:`;
+        const res = await localLlamaRuntime.completeRaw({ prompt, maxTokens: 220, temperature: 0.2 });
+        resultSummary = res.text.trim();
+      } else if (task.kind === 'llama_spec_draft') {
+        if (!localLlamaRuntime.isLoaded()) {
+          throw new Error('لم يُحمّل نموذج Draft GGUF على هذا الجهاز المساعد.');
+        }
+        const prompt = String(payload.prompt || '');
+        const maxTokens = Number(payload.maxTokens || 24);
+        const res = await localLlamaRuntime.completeRaw({ prompt, maxTokens, temperature: 0.1 });
+        resultSummary = res.text;
+      } else if (task.kind === 'echo_benchmark') {
+        if (localLlamaRuntime.isLoaded()) {
+          const res = await localLlamaRuntime.completeRaw({
+            prompt: 'Write one technical sentence about ARM CPU matrix multiplication:',
+            maxTokens: 32,
+            temperature: 0.1,
+          });
+          resultSummary = `${res.decodeTokPerSec.toFixed(1)} tok/s — ${res.text.slice(0, 80)}`;
+        } else {
+          const started = performance.now();
+          await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(payload)));
+          resultSummary = `CPU crypto latency ${(performance.now() - started).toFixed(2)} ms (لا يوجد GGUF محمّل)`;
+        }
+      } else if (task.kind === 'hash_sha256') {
         const text = String(payload.text || 'AetherNet');
         const hash = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
         const hashHex = Array.from(new Uint8Array(hash))
@@ -397,7 +500,6 @@ class LiveClusterClient {
     }
   }
 
-  // Public Coordinator Actions
   startCoordinatorServer() {
     this.sendJson({ type: 'cluster:start_server' });
   }
@@ -439,12 +541,33 @@ class LiveClusterClient {
     title: string;
     payload?: Record<string, unknown>;
   }) {
+    const clientTaskId =
+      typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `task-${Date.now()}`;
     this.sendJson({
       type: 'task:dispatch',
+      taskId: clientTaskId,
       targetNodeId: params.targetNodeId,
       kind: params.kind,
       title: params.title,
       payload: params.payload ?? {},
+    });
+    return clientTaskId;
+  }
+
+  dispatchTaskAndAwait(params: {
+    targetNodeId: string;
+    kind: ClusterTask['kind'];
+    title: string;
+    payload?: Record<string, unknown>;
+    timeoutMs?: number;
+  }): Promise<{ ok: boolean; resultSummary?: string; error?: string }> {
+    const taskId = this.dispatchTaskToPeer(params);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingTaskWaiters.delete(taskId);
+        resolve({ ok: false, error: 'انتهت مهلة استجابة الجهاز المساعد.' });
+      }, params.timeoutMs ?? 20_000);
+      this.pendingTaskWaiters.set(taskId, { resolve, timer });
     });
   }
 

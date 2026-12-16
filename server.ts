@@ -70,11 +70,149 @@ export function createServerApp() {
   app.use(cookieParser());
   registerGitHubRoutes(app);
 
+  let localOpenAiServerConfig = {
+    enabled: false,
+    allowLan: false,
+    apiKey: '',
+    activeModelId: 'local-gguf-active',
+  };
+
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       ok: true,
       geminiServerKeyAvailable: Boolean(process.env.GEMINI_API_KEY),
+      localOpenAiServerEnabled: localOpenAiServerConfig.enabled,
     });
+  });
+
+  app.post('/api/local-server/config', (req: Request, res: Response) => {
+    const body = req.body as Partial<typeof localOpenAiServerConfig>;
+    localOpenAiServerConfig = {
+      enabled: Boolean(body.enabled),
+      allowLan: Boolean(body.allowLan),
+      apiKey: typeof body.apiKey === 'string' ? body.apiKey.trim() : localOpenAiServerConfig.apiKey,
+      activeModelId: typeof body.activeModelId === 'string' && body.activeModelId.trim()
+        ? body.activeModelId.trim()
+        : localOpenAiServerConfig.activeModelId,
+    };
+    res.json({ ok: true, config: { enabled: localOpenAiServerConfig.enabled, allowLan: localOpenAiServerConfig.allowLan, hasApiKey: Boolean(localOpenAiServerConfig.apiKey), activeModelId: localOpenAiServerConfig.activeModelId } });
+  });
+
+  app.get('/v1/models', (req: Request, res: Response) => {
+    if (!localOpenAiServerConfig.enabled) {
+      res.status(503).json({ error: { message: 'AetherNet Local API Server is disabled in Settings.', type: 'service_unavailable' } });
+      return;
+    }
+    if (localOpenAiServerConfig.apiKey) {
+      const auth = req.header('Authorization') || '';
+      if (auth !== `Bearer ${localOpenAiServerConfig.apiKey}`) {
+        res.status(401).json({ error: { message: 'Unauthorized API key.', type: 'invalid_request_error' } });
+        return;
+      }
+    }
+    res.json({
+      object: 'list',
+      data: [
+        {
+          id: localOpenAiServerConfig.activeModelId,
+          object: 'model',
+          created: Math.floor(Date.now() / 1000),
+          owned_by: 'aethernet-local-llama',
+        },
+      ],
+    });
+  });
+
+  app.post('/v1/chat/completions', async (req: Request, res: Response) => {
+    if (!localOpenAiServerConfig.enabled) {
+      res.status(503).json({ error: { message: 'AetherNet Local API Server is disabled. Enable it in Settings.', type: 'service_unavailable' } });
+      return;
+    }
+    if (localOpenAiServerConfig.apiKey) {
+      const auth = req.header('Authorization') || '';
+      if (auth !== `Bearer ${localOpenAiServerConfig.apiKey}`) {
+        res.status(401).json({ error: { message: 'Invalid Bearer API key.', type: 'invalid_request_error' } });
+        return;
+      }
+    }
+    const { clusterHub } = await import('./server/clusterHub.ts');
+    const state = clusterHub.getPublicState();
+    const readyNodes = state.nodes.filter((n) => n.consentGranted && n.authenticated && n.state !== 'offline');
+    const targetNode = readyNodes.find((n) => n.loadedModelId) || readyNodes[0];
+
+    const body = req.body as {
+      model?: string;
+      messages?: Array<{ role: string; content: string }>;
+      max_tokens?: number;
+    };
+    const prompt = (body.messages ?? [])
+      .map((m) => `${m.role}: ${typeof m.content === 'string' ? m.content : ''}`)
+      .join('\n');
+
+    if (!targetNode) {
+      res.status(503).json({ error: { message: 'No connected device has an active model or worker session ready.', type: 'service_unavailable' } });
+      return;
+    }
+
+    try {
+      const task = clusterHub.dispatchTask({
+        targetNodeId: targetNode.nodeId,
+        kind: 'llama_chunk_eval',
+        title: 'Local OpenAI /v1/chat/completions',
+        payload: {
+          fileName: 'openai-api',
+          chunkText: prompt.slice(0, 6000),
+          question: body.messages?.[body.messages.length - 1]?.content || prompt,
+          maxTokens: body.max_tokens ?? 256,
+        },
+      });
+
+      const started = Date.now();
+      const poll = (): Promise<{ ok: boolean; text?: string; error?: string }> =>
+        new Promise((resolve) => {
+          const check = () => {
+            const latest = clusterHub.getPublicState().tasks.find((t) => t.taskId === task.taskId);
+            if (latest && (latest.status === 'completed' || latest.status === 'failed' || latest.status === 'cancelled')) {
+              resolve({
+                ok: latest.status === 'completed',
+                text: latest.resultSummary,
+                error: latest.error,
+              });
+              return;
+            }
+            if (Date.now() - started > 30_000) {
+              resolve({ ok: false, error: 'Timed out waiting for local llama.cpp worker response.' });
+              return;
+            }
+            setTimeout(check, 200);
+          };
+          check();
+        });
+
+      const result = await poll();
+      if (!result.ok) {
+        res.status(500).json({ error: { message: result.error || 'Local model execution failed.' } });
+        return;
+      }
+
+      res.json({
+        id: `chatcmpl-${task.taskId}`,
+        object: 'chat.completion',
+        created: Math.floor(Date.now() / 1000),
+        model: body.model || localOpenAiServerConfig.activeModelId,
+        choices: [
+          {
+            index: 0,
+            message: { role: 'assistant', content: result.text || '' },
+            finish_reason: 'stop',
+          },
+        ],
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: { message: err instanceof Error ? err.message : 'OpenAI local dispatch error' },
+      });
+    }
   });
 
   app.get('/api/artifacts/:id', (req: Request, res: Response) => {

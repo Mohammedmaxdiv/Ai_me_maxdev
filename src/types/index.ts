@@ -2,7 +2,18 @@ import type { InteractiveBlock } from '@/src/interactive/schemas/protocol';
 
 export type ProviderId = 'gemini' | 'grok' | 'local';
 
-export type AppPage = 'chat' | 'chats' | 'github' | 'multi-device' | 'tasks' | 'api-keys' | 'files' | 'settings';
+export type AppPage =
+  | 'chat'
+  | 'chats'
+  | 'models'
+  | 'pals'
+  | 'benchmark'
+  | 'github'
+  | 'multi-device'
+  | 'tasks'
+  | 'api-keys'
+  | 'files'
+  | 'settings';
 
 export type AppLanguage = 'ar' | 'en';
 export type AppTheme = 'light' | 'dark';
@@ -16,7 +27,7 @@ export interface ApiKeyEntry {
   secretKey: string;
   maskedPreview: string;
   enabled: boolean;
-  priority: number; // Lower number = higher priority (1 is highest)
+  priority: number;
   status: KeyStatus;
   lastError?: string;
   lastTestedAt?: number;
@@ -34,6 +45,63 @@ export interface ModelInfo {
   phaseAvailable: boolean;
   descriptionAr: string;
   descriptionEn: string;
+}
+
+export type LocalModelFamily = 'Gemma' | 'Qwen3.5' | 'LFM2.5' | 'Llama' | 'Local';
+export type LocalModelSourceKind = 'local_file' | 'huggingface' | 'remote_peer';
+
+export interface LocalModelEntry {
+  id: string;
+  name: string;
+  family: LocalModelFamily;
+  sourceKind: LocalModelSourceKind;
+  repoId?: string;
+  fileName: string;
+  downloadUrl?: string;
+  sizeBytes: number;
+  quantization?: string;
+  architecture?: string;
+  layerCount?: number;
+  contextLength?: number;
+  embeddingLength?: number;
+  isDownloaded: boolean;
+  isCatalogPreset?: boolean;
+  localFileRef?: 'indexeddb' | 'opfs' | 'picker_handle' | 'saf_uri';
+  safUri?: string;
+  shardCount?: number;
+  descriptionAr?: string;
+  descriptionEn?: string;
+  createdAt: number;
+  lastLoadedAt?: number;
+}
+
+export interface PalPersona {
+  id: string;
+  name: string;
+  roleTitle: string;
+  systemPrompt: string;
+  preferredModelId?: string;
+  preferredProviderId?: ProviderId;
+  enableWebSearch?: boolean;
+  voiceRate?: number;
+  colorTone: 'blue' | 'emerald' | 'indigo' | 'amber' | 'rose';
+  createdAt: number;
+}
+
+export interface BenchmarkRunRecord {
+  id: string;
+  modelId: string;
+  modelName: string;
+  mode: 'single_device' | 'distributed_cluster';
+  nodesCount: number;
+  promptTokensPerSec: number;
+  generationTokensPerSec: number;
+  totalTimeMs: number;
+  contextSize: number;
+  threads: number;
+  kvCacheType: string;
+  deviceSummary: string;
+  createdAt: number;
 }
 
 export interface MessageAttachment {
@@ -100,7 +168,7 @@ export interface AppTask {
   status: TaskStatus;
   startedAt: number;
   endedAt?: number;
-  progressPercent: number | null; // Strictly null unless deterministic steps/bytes are known
+  progressPercent: number | null;
   estimatedRemainingMs: number | null;
   currentStageLabel?: string;
   details?: string;
@@ -131,6 +199,12 @@ export interface ChatMessage {
   errorCode?: string;
   tokenEstimate?: number;
   usedKeyId?: string;
+  generationMetrics?: {
+    promptTokensPerSec?: number;
+    tokensPerSec?: number;
+    distributedNodes?: number;
+    executionMode?: 'single_device' | 'speculative_cluster' | 'chunk_parallel' | 'cloud';
+  };
 }
 
 export interface Conversation {
@@ -140,6 +214,7 @@ export interface Conversation {
   updatedAt: number;
   providerId: ProviderId;
   modelId: string;
+  palId?: string;
   contextSummary?: string;
   summarizedUpToIndex?: number;
   estimatedTokens: number;
@@ -198,17 +273,61 @@ export interface StoredFile {
   createdAt: number;
 }
 
+export interface LlamaInitConfig {
+  hardwareBackend: 'auto' | 'cpu' | 'webgpu' | 'distributed_cluster';
+  nCtx: number;
+  nThreads: number;
+  nBatch: number;
+  nGpuLayers: number;
+  kvCacheType: 'f16' | 'q8_0' | 'q4_0';
+  flashAttn: boolean;
+  useMmap: boolean;
+  useMlock: boolean;
+  repackWeights: boolean;
+  moeDiskStreaming: boolean;
+  autoOffloadBackground: boolean;
+  autoNavigateToChat: boolean;
+  distributedStrategy: 'auto' | 'single_only' | 'speculative_draft' | 'chunk_parallel' | 'ggml_rpc';
+}
+
+export interface LlamaGenerationConfig {
+  temperature: number;
+  topP: number;
+  topK: number;
+  minP: number;
+  repeatPenalty: number;
+  maxTokens: number;
+}
+
+export interface VoiceAndServerConfig {
+  ttsEnabled: boolean;
+  sttEnabled: boolean;
+  handsFreeEnabled: boolean;
+  spokenLanguage: 'auto' | 'ar-SA' | 'en-US';
+  selectedAsrPreset: 'base' | 'small' | 'large-turbo';
+  localApiServerEnabled: boolean;
+  localApiPort: number;
+  localApiAllowLan: boolean;
+  localApiKey: string;
+  webSearchEnabled: boolean;
+  webSearchProvider: 'duckduckgo' | 'brave' | 'google';
+}
+
 export interface AppSettings {
   language: AppLanguage;
   theme: AppTheme;
   defaultProviderId: ProviderId;
   defaultModelId: string;
+  activePalId?: string;
   systemPrompt: string;
   streamingEnabled: boolean;
   showThinkingProcess: boolean;
   autoSummarizeContext: boolean;
-  contextThresholdRatio: number; // e.g. 0.78
+  contextThresholdRatio: number;
   useServerGeminiFallback: boolean;
+  llamaInit: LlamaInitConfig;
+  llamaGen: LlamaGenerationConfig;
+  voiceAndServer: VoiceAndServerConfig;
 }
 
 export interface StreamEvent {
@@ -235,5 +354,5 @@ export interface StreamEvent {
   rotatedFromKeyId?: string;
   rotatedToKeyId?: string;
   usedKeyId?: string;
+  generationMetrics?: ChatMessage['generationMetrics'];
 }
-

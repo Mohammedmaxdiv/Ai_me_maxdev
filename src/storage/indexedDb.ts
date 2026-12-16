@@ -2,8 +2,11 @@ import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type {
   ApiKeyEntry,
   AppSettings,
+  BenchmarkRunRecord,
   ChatMessage,
   Conversation,
+  LocalModelEntry,
+  PalPersona,
   StoredFile,
 } from '@/src/types';
 
@@ -32,10 +35,25 @@ interface AetherNetDBSchema extends DBSchema {
     key: string;
     value: { id: string; value: AppSettings };
   };
+  local_models: {
+    key: string;
+    value: LocalModelEntry;
+    indexes: { 'by-created': number };
+  };
+  pals: {
+    key: string;
+    value: PalPersona;
+    indexes: { 'by-created': number };
+  };
+  benchmarks: {
+    key: string;
+    value: BenchmarkRunRecord;
+    indexes: { 'by-created': number };
+  };
 }
 
 const DB_NAME = 'aethernet-ai-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 let dbPromise: Promise<IDBPDatabase<AetherNetDBSchema>> | null = null;
 
@@ -61,6 +79,18 @@ export function getDb(): Promise<IDBPDatabase<AetherNetDBSchema>> {
         }
         if (!db.objectStoreNames.contains('settings')) {
           db.createObjectStore('settings', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('local_models')) {
+          const lmStore = db.createObjectStore('local_models', { keyPath: 'id' });
+          lmStore.createIndex('by-created', 'createdAt');
+        }
+        if (!db.objectStoreNames.contains('pals')) {
+          const palStore = db.createObjectStore('pals', { keyPath: 'id' });
+          palStore.createIndex('by-created', 'createdAt');
+        }
+        if (!db.objectStoreNames.contains('benchmarks')) {
+          const benchStore = db.createObjectStore('benchmarks', { keyPath: 'id' });
+          benchStore.createIndex('by-created', 'createdAt');
         }
       },
     });
@@ -177,5 +207,53 @@ export const dbStorage = {
   async saveSettings(settings: AppSettings): Promise<void> {
     const db = await getDb();
     await db.put('settings', { id: 'app_settings', value: settings });
+  },
+
+  async listLocalModels(): Promise<LocalModelEntry[]> {
+    const db = await getDb();
+    const all = await db.getAll('local_models');
+    return all.sort((a, b) => b.createdAt - a.createdAt);
+  },
+
+  async saveLocalModel(model: LocalModelEntry): Promise<void> {
+    const db = await getDb();
+    await db.put('local_models', model);
+  },
+
+  async deleteLocalModel(id: string): Promise<void> {
+    const db = await getDb();
+    await db.delete('local_models', id);
+  },
+
+  async listPals(): Promise<PalPersona[]> {
+    const db = await getDb();
+    const all = await db.getAll('pals');
+    return all.sort((a, b) => b.createdAt - a.createdAt);
+  },
+
+  async savePal(pal: PalPersona): Promise<void> {
+    const db = await getDb();
+    await db.put('pals', pal);
+  },
+
+  async deletePal(id: string): Promise<void> {
+    const db = await getDb();
+    await db.delete('pals', id);
+  },
+
+  async listBenchmarks(): Promise<BenchmarkRunRecord[]> {
+    const db = await getDb();
+    const all = await db.getAll('benchmarks');
+    return all.sort((a, b) => b.createdAt - a.createdAt);
+  },
+
+  async saveBenchmark(record: BenchmarkRunRecord): Promise<void> {
+    const db = await getDb();
+    await db.put('benchmarks', record);
+  },
+
+  async clearBenchmarks(): Promise<void> {
+    const db = await getDb();
+    await db.clear('benchmarks');
   },
 };

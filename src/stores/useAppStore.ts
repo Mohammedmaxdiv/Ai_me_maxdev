@@ -5,13 +5,19 @@ import type {
   AppPage,
   AppSettings,
   AppTheme,
+  BenchmarkRunRecord,
   ChatMessage,
   Conversation,
   GeneratedArtifact,
   KeyStatus,
+  LlamaGenerationConfig,
+  LlamaInitConfig,
+  LocalModelEntry,
+  PalPersona,
   ProviderId,
   StoredFile,
   ToolActivityItem,
+  VoiceAndServerConfig,
 } from '@/src/types';
 import { dbStorage } from '@/src/storage/indexedDb';
 import { maskApiKey, secureKeyStorage } from '@/src/storage/secureStorage';
@@ -32,19 +38,99 @@ import { liveClusterClient } from '@/src/realtime/LiveStateManager';
 import { taskManager } from '@/src/tasks/TaskManager';
 import { formatUserErrorMessage } from '@/src/utils/errorTranslator';
 import { extractUiBlocksFromMarkdown } from '@/src/interactive/schemas/protocol';
+import { CURATED_LOCAL_CATALOG, detectFamilyFromName, extractQuantLabel } from '@/src/services/huggingFaceService';
+import { localLlamaRuntime } from '@/src/inference/LocalLlamaRuntime';
+import { resolveSpeechLanguage, speakText } from '@/src/services/voiceService';
+
+export const DEFAULT_LLAMA_INIT: LlamaInitConfig = {
+  hardwareBackend: 'auto',
+  nCtx: 2048,
+  nThreads: 4,
+  nBatch: 512,
+  nGpuLayers: 99,
+  kvCacheType: 'q8_0',
+  flashAttn: true,
+  useMmap: true,
+  useMlock: false,
+  repackWeights: true,
+  moeDiskStreaming: true,
+  autoOffloadBackground: true,
+  autoNavigateToChat: true,
+  distributedStrategy: 'auto',
+};
+
+export const DEFAULT_LLAMA_GEN: LlamaGenerationConfig = {
+  temperature: 0.7,
+  topP: 0.9,
+  topK: 40,
+  minP: 0.05,
+  repeatPenalty: 1.1,
+  maxTokens: 1024,
+};
+
+export const DEFAULT_VOICE_SERVER: VoiceAndServerConfig = {
+  ttsEnabled: false,
+  sttEnabled: true,
+  handsFreeEnabled: false,
+  spokenLanguage: 'auto',
+  selectedAsrPreset: 'base',
+  localApiServerEnabled: false,
+  localApiPort: 8080,
+  localApiAllowLan: false,
+  localApiKey: '',
+  webSearchEnabled: false,
+  webSearchProvider: 'duckduckgo',
+};
 
 const DEFAULT_SETTINGS: AppSettings = {
   language: 'ar',
   theme: 'light',
   defaultProviderId: 'gemini',
   defaultModelId: 'gemini-4-hydrogen',
+  activePalId: undefined,
   systemPrompt: '',
   streamingEnabled: true,
   showThinkingProcess: true,
   autoSummarizeContext: true,
   contextThresholdRatio: 0.78,
   useServerGeminiFallback: true,
+  llamaInit: DEFAULT_LLAMA_INIT,
+  llamaGen: DEFAULT_LLAMA_GEN,
+  voiceAndServer: DEFAULT_VOICE_SERVER,
 };
+
+const DEFAULT_PALS: PalPersona[] = [
+  {
+    id: 'pal-general-assistant',
+    name: 'المساعد الذكي الشامل',
+    roleTitle: 'مساعد عام سريع بالعربية والإنجليزية',
+    systemPrompt: 'أنت مساعد ذكي دقيق وعملي. قدّم إجابات مباشرة ومنظمة ومختصرة دون حشو غير ضروري.',
+    enableWebSearch: false,
+    voiceRate: 1.0,
+    colorTone: 'blue',
+    createdAt: 1700000001000,
+  },
+  {
+    id: 'pal-local-coder',
+    name: 'مهندس البرمجيات المحلي',
+    roleTitle: 'مراجعة الأكواد وتطوير Android/TypeScript',
+    systemPrompt: 'You are a senior software architect and Android engineer. Deliver clean, production-grade code and concise technical explanations.',
+    enableWebSearch: false,
+    voiceRate: 1.05,
+    colorTone: 'emerald',
+    createdAt: 1700000002000,
+  },
+  {
+    id: 'pal-voice-tutor',
+    name: 'المتحدث الصوتي المباشر',
+    roleTitle: 'مُحاور صوتي متفاعل للمحادثة بدون استخدام اليدين',
+    systemPrompt: 'أجب بأسلوب طبيعي واضح ومناسب للقراءة الصوتية دون جداول معقدة أو رموز برمجية طويلة إلا إذا طُلب منك.',
+    enableWebSearch: false,
+    voiceRate: 1.0,
+    colorTone: 'indigo',
+    createdAt: 1700000003000,
+  },
+];
 
 interface AppState {
   initialized: boolean;
@@ -58,6 +144,12 @@ interface AppState {
   files: StoredFile[];
   apiKeys: ApiKeyEntry[];
   draftAttachmentIds: string[];
+
+  // Local llama.cpp models, Pals, Benchmarks
+  localModels: LocalModelEntry[];
+  loadedLocalModelId: string | null;
+  pals: PalPersona[];
+  benchmarks: BenchmarkRunRecord[];
 
   isGenerating: boolean;
   isSummarizing: boolean;
@@ -73,8 +165,26 @@ interface AppState {
 
   // Settings
   updateSettings: (partial: Partial<AppSettings>) => Promise<void>;
+  updateLlamaInit: (partial: Partial<LlamaInitConfig>) => Promise<void>;
+  updateLlamaGen: (partial: Partial<LlamaGenerationConfig>) => Promise<void>;
+  updateVoiceAndServer: (partial: Partial<VoiceAndServerConfig>) => Promise<void>;
   setLanguage: (lang: AppLanguage) => Promise<void>;
   setTheme: (theme: AppTheme) => Promise<void>;
+
+  // Local GGUF Models & Benchmarking
+  importLocalGgufFiles: (rawFiles: File[]) => Promise<LocalModelEntry | null>;
+  addCatalogOrHfModel: (entry: LocalModelEntry) => Promise<void>;
+  downloadHfModel: (model: LocalModelEntry) => Promise<void>;
+  loadLocalModel: (model: LocalModelEntry) => Promise<void>;
+  unloadLocalModel: () => Promise<void>;
+  deleteLocalModel: (modelId: string) => Promise<void>;
+  runLocalBenchmark: () => Promise<BenchmarkRunRecord>;
+  clearBenchmarkHistory: () => Promise<void>;
+
+  // Pals
+  savePal: (pal: PalPersona) => Promise<void>;
+  deletePal: (id: string) => Promise<void>;
+  activatePal: (id?: string) => Promise<void>;
 
   // Conversations & Chat
   createConversation: (title?: string) => Promise<string>;
@@ -82,6 +192,7 @@ interface AppState {
   renameConversation: (id: string, title: string) => Promise<void>;
   deleteConversation: (id: string) => Promise<void>;
   clearAllConversations: () => Promise<void>;
+  exportConversationsJson: () => string;
   switchModelOrProvider: (providerId: ProviderId, modelId: string) => Promise<void>;
 
   // Attachments
@@ -125,6 +236,23 @@ function applyDocumentPreferences(settings: AppSettings) {
   }
 }
 
+async function syncLocalApiServerConfig(settings: AppSettings, activeModelId?: string) {
+  try {
+    await fetch('/api/local-server/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        enabled: settings.voiceAndServer.localApiServerEnabled,
+        allowLan: settings.voiceAndServer.localApiAllowLan,
+        apiKey: settings.voiceAndServer.localApiKey,
+        activeModelId: activeModelId || settings.defaultModelId,
+      }),
+    });
+  } catch {
+    // Offline or non-server mode
+  }
+}
+
 export const useAppStore = create<AppState>((set, get) => ({
   initialized: false,
   activePage: 'chat',
@@ -138,6 +266,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   apiKeys: [],
   draftAttachmentIds: [],
 
+  localModels: CURATED_LOCAL_CATALOG,
+  loadedLocalModelId: null,
+  pals: DEFAULT_PALS,
+  benchmarks: [],
+
   isGenerating: false,
   isSummarizing: false,
   abortController: null,
@@ -146,15 +279,55 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async initializeApp() {
     if (get().initialized) return;
-    const [savedSettings, conversations, files, apiKeys] = await Promise.all([
-      dbStorage.getSettings(),
-      dbStorage.listConversations(),
-      dbStorage.listFiles(),
-      secureKeyStorage.loadAllKeys(),
-    ]);
+    const [savedSettings, conversations, files, apiKeys, savedLocalModels, savedPals, benchmarks, cachedOpfs] =
+      await Promise.all([
+        dbStorage.getSettings(),
+        dbStorage.listConversations(),
+        dbStorage.listFiles(),
+        secureKeyStorage.loadAllKeys(),
+        dbStorage.listLocalModels(),
+        dbStorage.listPals(),
+        dbStorage.listBenchmarks(),
+        localLlamaRuntime.listCachedDownloads(),
+      ]);
 
-    const mergedSettings: AppSettings = { ...DEFAULT_SETTINGS, ...(savedSettings ?? {}) };
+    const mergedSettings: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      ...(savedSettings ?? {}),
+      llamaInit: {
+        ...DEFAULT_LLAMA_INIT,
+        ...(savedSettings?.llamaInit ?? {}),
+      },
+      llamaGen: {
+        ...DEFAULT_LLAMA_GEN,
+        ...(savedSettings?.llamaGen ?? {}),
+      },
+      voiceAndServer: {
+        ...DEFAULT_VOICE_SERVER,
+        ...(savedSettings?.voiceAndServer ?? {}),
+      },
+    };
     applyDocumentPreferences(mergedSettings);
+
+    const cachedUrls = new Set(cachedOpfs.map((c) => c.url));
+    const byId = new Map<string, LocalModelEntry>();
+    for (const preset of CURATED_LOCAL_CATALOG) {
+      byId.set(preset.id, {
+        ...preset,
+        isDownloaded: Boolean(preset.downloadUrl && cachedUrls.has(preset.downloadUrl)),
+      });
+    }
+    for (const custom of savedLocalModels) {
+      const existing = byId.get(custom.id);
+      byId.set(custom.id, {
+        ...(existing ?? {}),
+        ...custom,
+        isDownloaded:
+          custom.isDownloaded || Boolean(custom.downloadUrl && cachedUrls.has(custom.downloadUrl)),
+      });
+    }
+
+    const activePals = savedPals.length > 0 ? savedPals : DEFAULT_PALS;
 
     let activeConvId: string | null = conversations[0]?.id ?? null;
     const initialMessages: Record<string, ChatMessage[]> = {};
@@ -162,7 +335,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       initialMessages[activeConvId] = await dbStorage.listMessages(activeConvId);
     }
 
-    // Probe server capability (returns only boolean, never exposes any secret)
     let serverHasGeminiKey = false;
     try {
       const capRes = await fetch('/api/health');
@@ -174,6 +346,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       serverHasGeminiKey = false;
     }
 
+    localLlamaRuntime.subscribe((rt) => {
+      set({ loadedLocalModelId: rt.loadedModel?.id ?? null });
+    });
+
     set({
       initialized: true,
       settings: mergedSettings,
@@ -182,10 +358,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       messagesByConversation: initialMessages,
       files,
       apiKeys,
+      localModels: Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt),
+      pals: activePals,
+      benchmarks,
       serverHasGeminiKey,
     });
 
-    // Auto-connect to local cluster hub in background
+    void syncLocalApiServerConfig(mergedSettings);
+
     try {
       liveClusterClient.connect();
     } catch {
@@ -206,10 +386,26 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   async updateSettings(partial) {
-    const next = { ...get().settings, ...partial };
+    const next: AppSettings = { ...get().settings, ...partial };
     applyDocumentPreferences(next);
     await dbStorage.saveSettings(next);
     set({ settings: next });
+    void syncLocalApiServerConfig(next, localLlamaRuntime.getState().loadedModel?.id);
+  },
+
+  async updateLlamaInit(partial) {
+    const nextInit = { ...get().settings.llamaInit, ...partial };
+    await get().updateSettings({ llamaInit: nextInit });
+  },
+
+  async updateLlamaGen(partial) {
+    const nextGen = { ...get().settings.llamaGen, ...partial };
+    await get().updateSettings({ llamaGen: nextGen });
+  },
+
+  async updateVoiceAndServer(partial) {
+    const nextVoice = { ...get().settings.voiceAndServer, ...partial };
+    await get().updateSettings({ voiceAndServer: nextVoice });
   },
 
   async setLanguage(language) {
@@ -218,6 +414,187 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async setTheme(theme) {
     await get().updateSettings({ theme });
+  },
+
+  async importLocalGgufFiles(rawFiles) {
+    if (rawFiles.length === 0) return null;
+    const sorted = [...rawFiles].sort((a, b) => a.name.localeCompare(b.name));
+    const header = await localLlamaRuntime.inspectLocalFiles(sorted);
+    const totalSize = sorted.reduce((sum, f) => sum + f.size, 0);
+    const cleanBaseName = sorted[0].name.replace(/-\d+-of-\d+\.gguf$/i, '.gguf');
+    const modelId = `local-${cleanBaseName.replace(/[^a-zA-Z0-9._-]/g, '_')}-${sorted[0].size}`;
+
+    const entry: LocalModelEntry = {
+      id: modelId,
+      name: header.modelName || cleanBaseName.replace(/\.gguf$/i, ''),
+      family: detectFamilyFromName(header.modelName || header.architecture || cleanBaseName),
+      sourceKind: 'local_file',
+      fileName: cleanBaseName,
+      sizeBytes: totalSize,
+      quantization: extractQuantLabel(cleanBaseName),
+      architecture: header.architecture ?? undefined,
+      layerCount: header.layerCount ?? undefined,
+      contextLength: header.contextLength ?? undefined,
+      embeddingLength: header.embeddingLength ?? undefined,
+      isDownloaded: true,
+      localFileRef: 'picker_handle',
+      shardCount: sorted.length,
+      descriptionAr: `ملف محلي على جهازك (${header.architecture ?? 'gguf'} · ${header.layerCount ?? '?'} طبقة)`,
+      descriptionEn: `Local GGUF on device (${header.architecture ?? 'gguf'} · ${header.layerCount ?? '?'} layers)`,
+      createdAt: Date.now(),
+    };
+
+    localLlamaRuntime.registerLocalBlobs(entry.id, sorted, header);
+    await dbStorage.saveLocalModel(entry);
+    const updatedList = [entry, ...get().localModels.filter((m) => m.id !== entry.id)];
+    set({ localModels: updatedList });
+    return entry;
+  },
+
+  async addCatalogOrHfModel(entry) {
+    await dbStorage.saveLocalModel(entry);
+    const next = [entry, ...get().localModels.filter((m) => m.id !== entry.id)];
+    set({ localModels: next });
+  },
+
+  async downloadHfModel(model) {
+    const lang = get().settings.language;
+    const task = taskManager.createTask({
+      kind: 'model_process',
+      name: lang === 'ar' ? `تنزيل نموذج GGUF: ${model.name}` : `Download GGUF: ${model.name}`,
+      cancellable: false,
+    });
+
+    try {
+      await localLlamaRuntime.downloadHuggingFaceModel(model, (loaded, total) => {
+        if (total > 0) {
+          taskManager.setProgress(task.taskId, Math.round((loaded / total) * 100), model.fileName);
+        }
+      });
+
+      const updated: LocalModelEntry = {
+        ...model,
+        isDownloaded: true,
+        localFileRef: 'opfs',
+      };
+      await dbStorage.saveLocalModel(updated);
+      set({
+        localModels: get().localModels.map((m) => (m.id === updated.id ? updated : m)),
+      });
+      taskManager.completeTask(
+        task.taskId,
+        lang === 'ar' ? `تم تنزيل ${model.name} إلى التخزين المحلي بنجاح.` : `Downloaded ${model.name} to local OPFS cache.`
+      );
+    } catch (err) {
+      taskManager.failTask(task.taskId, err instanceof Error ? err.message : 'Download failed');
+      throw err;
+    }
+  },
+
+  async loadLocalModel(model) {
+    const lang = get().settings.language;
+    const task = taskManager.createTask({
+      kind: 'model_process',
+      name: lang === 'ar' ? `تحميل نموذج llama.cpp: ${model.name}` : `Load llama.cpp: ${model.name}`,
+      cancellable: false,
+    });
+    try {
+      await localLlamaRuntime.loadModel(model, get().settings.llamaInit);
+      const updated: LocalModelEntry = {
+        ...model,
+        isDownloaded: true,
+        lastLoadedAt: Date.now(),
+      };
+      await dbStorage.saveLocalModel(updated);
+      set({
+        localModels: get().localModels.map((m) => (m.id === updated.id ? updated : m)),
+        loadedLocalModelId: updated.id,
+      });
+
+      await get().switchModelOrProvider('local', updated.id);
+      if (get().settings.llamaInit.autoNavigateToChat) {
+        set({ activePage: 'chat', sidebarOpen: false });
+      }
+      taskManager.completeTask(task.taskId);
+    } catch (err) {
+      taskManager.failTask(task.taskId, err instanceof Error ? err.message : 'Load failed');
+      throw err;
+    }
+  },
+
+  async unloadLocalModel() {
+    await localLlamaRuntime.unloadModel();
+    set({ loadedLocalModelId: null });
+  },
+
+  async deleteLocalModel(modelId) {
+    const target = get().localModels.find((m) => m.id === modelId);
+    if (!target) return;
+    if (localLlamaRuntime.isLoaded(modelId)) {
+      await localLlamaRuntime.unloadModel();
+    }
+    await localLlamaRuntime.removeCachedModel(target.downloadUrl);
+
+    if (target.isCatalogPreset) {
+      const reset: LocalModelEntry = { ...target, isDownloaded: false };
+      await dbStorage.saveLocalModel(reset);
+      set({
+        localModels: get().localModels.map((m) => (m.id === modelId ? reset : m)),
+      });
+    } else {
+      await dbStorage.deleteLocalModel(modelId);
+      set({
+        localModels: get().localModels.filter((m) => m.id !== modelId),
+      });
+    }
+  },
+
+  async runLocalBenchmark() {
+    const { llamaInit, llamaGen } = get().settings;
+    const record = await localLlamaRuntime.runBenchmark(llamaInit, llamaGen);
+    const activeNodes = liveClusterClient
+      .getState()
+      .nodes.filter((n) => n.authenticated && n.consentGranted && n.state !== 'offline');
+    if (llamaInit.distributedStrategy !== 'single_only' && activeNodes.length > 1) {
+      record.mode = 'distributed_cluster';
+      record.nodesCount = activeNodes.length;
+    }
+    await dbStorage.saveBenchmark(record);
+    set({ benchmarks: [record, ...get().benchmarks] });
+    return record;
+  },
+
+  async clearBenchmarkHistory() {
+    await dbStorage.clearBenchmarks();
+    set({ benchmarks: [] });
+  },
+
+  async savePal(pal) {
+    await dbStorage.savePal(pal);
+    const exists = get().pals.some((p) => p.id === pal.id);
+    set({
+      pals: exists ? get().pals.map((p) => (p.id === pal.id ? pal : p)) : [pal, ...get().pals],
+    });
+  },
+
+  async deletePal(id) {
+    await dbStorage.deletePal(id);
+    const next = get().pals.filter((p) => p.id !== id);
+    set({ pals: next });
+    if (get().settings.activePalId === id) {
+      await get().updateSettings({ activePalId: undefined });
+    }
+  },
+
+  async activatePal(id) {
+    await get().updateSettings({ activePalId: id });
+    const pal = get().pals.find((p) => p.id === id);
+    if (pal?.preferredProviderId && pal.preferredModelId) {
+      await get().switchModelOrProvider(pal.preferredProviderId, pal.preferredModelId);
+    }
+    if (id) {
+      set({ activePage: 'chat', sidebarOpen: false });
+    }
   },
 
   async createConversation(title) {
@@ -234,6 +611,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       updatedAt: now,
       providerId: settings.defaultProviderId,
       modelId: settings.defaultModelId,
+      palId: settings.activePalId,
       estimatedTokens: 0,
     };
 
@@ -300,12 +678,27 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
   },
 
+  exportConversationsJson() {
+    const { conversations, messagesByConversation } = get();
+    return JSON.stringify(
+      {
+        exportedAt: new Date().toISOString(),
+        app: 'AetherNet AI',
+        conversations: conversations.map((c) => ({
+          ...c,
+          messages: messagesByConversation[c.id] ?? [],
+        })),
+      },
+      null,
+      2
+    );
+  },
+
   async switchModelOrProvider(providerId, modelId) {
     await get().updateSettings({ defaultProviderId: providerId, defaultModelId: modelId });
     const activeId = get().activeConversationId;
     if (!activeId) return;
 
-    // Preserve full conversation context when switching provider/model
     const convs = get().conversations.map((c) =>
       c.id === activeId ? { ...c, providerId, modelId, updatedAt: Date.now() } : c
     );
@@ -467,7 +860,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     const conv = get().conversations.find((c) => c.id === convId)!;
     const existingMsgs = get().messagesByConversation[convId] ?? [];
 
-    // Update auto-title on first message
     let nextTitle = conv.title;
     if (existingMsgs.length === 0 && trimmed) {
       nextTitle = trimmed.slice(0, 48) + (trimmed.length > 48 ? '...' : '');
@@ -493,7 +885,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     await dbStorage.saveMessage(userMsg);
 
     const modelMeta = getModelById(conv.modelId);
-    const contextLimit = modelMeta?.contextWindowTokens ?? 128_000;
+    const localModelMeta = get().localModels.find((m) => m.id === conv.modelId);
+    const contextLimit =
+      localModelMeta?.contextLength ??
+      modelMeta?.contextWindowTokens ??
+      settings.llamaInit.nCtx ??
+      32_000;
     const activeSlice = buildContextMessages(msgsAfterUser, conv.contextSummary, conv.summarizedUpToIndex);
     const currentTokens = estimateMessagesTokens(activeSlice, settings.systemPrompt);
 
@@ -516,7 +913,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       draftAttachmentIds: [],
     });
 
-    // Auto-summarize older turns if approaching model context threshold
     if (
       settings.autoSummarizeContext &&
       msgsAfterUser.length >= 6 &&
@@ -548,7 +944,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     const actualUserIdx = msgs.length - 1 - lastUserIdx;
     const userMsg = msgs[actualUserIdx];
 
-    // Remove assistant/error messages after that user message
     const firstToRemove = msgs[actualUserIdx + 1];
     if (firstToRemove) {
       await dbStorage.deleteMessagesAfter(activeConversationId, firstToRemove.createdAt);
@@ -638,6 +1033,11 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
   const contextMessages = buildContextMessages(msgs, conv.contextSummary, conv.summarizedUpToIndex);
   const lang = state.settings.language;
 
+  const activePal = state.pals.find((p) => p.id === (conv.palId || state.settings.activePalId));
+  const combinedSystemPrompt = [activePal?.systemPrompt, state.settings.systemPrompt]
+    .filter((s) => Boolean(s && s.trim()))
+    .join('\n\n');
+
   const assistantMsgId = crypto.randomUUID();
   const controller = new AbortController();
 
@@ -645,7 +1045,7 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
     kind: 'api_request',
     name:
       lang === 'ar'
-        ? `توليد الرد بالذكاء الاصطناعي (${conv.modelId})`
+        ? `توليد الرد (${conv.modelId})`
         : `AI Generation (${conv.modelId})`,
     conversationId,
     messageId: assistantMsgId,
@@ -684,7 +1084,8 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
   let thinkingDurationMs: number | undefined;
   let toolActivities: ToolActivityItem[] = [];
   let generatedArtifacts: GeneratedArtifact[] = [];
-  let liveUiBlocks: any[] | undefined = undefined;
+  let liveUiBlocks: ChatMessage['uiBlocks'] = undefined;
+  let generationMetrics: ChatMessage['generationMetrics'] = undefined;
   const pendingArtifactSaves: Promise<void>[] = [];
   const streamStartedAt = Date.now();
   let usedKeyId: string | undefined;
@@ -723,14 +1124,18 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
       messages: contextMessages,
       attachedFiles,
       savedFiles: useAppStore.getState().files,
-      systemPrompt: useAppStore.getState().settings.systemPrompt,
+      systemPrompt: combinedSystemPrompt || undefined,
       apiKeys: useAppStore.getState().apiKeys,
       useServerGeminiFallback: useAppStore.getState().settings.useServerGeminiFallback,
       includeThoughts: useAppStore.getState().settings.showThinkingProcess,
-      enableTools: true,
+      enableTools: conv.providerId !== 'local',
       signal: controller.signal,
       onKeyStatusChange: handleKeyStatus,
     })) {
+      if (event.generationMetrics) {
+        generationMetrics = event.generationMetrics;
+      }
+
       if (event.type === 'key_rotated') {
         const curLang = useAppStore.getState().settings.language;
         useAppStore.setState({
@@ -793,7 +1198,7 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
                 updateLiveMessage({ generatedArtifacts });
               }
             } catch {
-              // Keep direct downloadUrl if IndexedDB hydration fails
+              // Keep direct downloadUrl
             }
           })();
           pendingArtifactSaves.push(savePromise);
@@ -822,6 +1227,7 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
           generatedArtifacts: generatedArtifacts.length > 0 ? generatedArtifacts : undefined,
           uiBlocks: liveUiBlocks,
           usedKeyId,
+          generationMetrics,
         });
       } else if (event.type === 'error') {
         await Promise.allSettled(pendingArtifactSaves);
@@ -841,6 +1247,7 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
           isError: !accumulated,
           errorCode: event.errorCode,
           usedKeyId,
+          generationMetrics,
           taskId: task.taskId,
         };
         await dbStorage.saveMessage(errMsg);
@@ -859,7 +1266,8 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
 
     await Promise.allSettled(pendingArtifactSaves);
 
-    const curLang = useAppStore.getState().settings.language;
+    const curSettings = useAppStore.getState().settings;
+    const curLang = curSettings.language;
     taskManager.completeTask(
       task.taskId,
       curLang === 'ar' ? 'اكتمل توليد الرد بنجاح.' : 'Response generated successfully.'
@@ -875,6 +1283,7 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
       generatedArtifacts: generatedArtifacts.length > 0 ? generatedArtifacts : undefined,
       uiBlocks: parsedBlocks.length > 0 ? parsedBlocks : liveUiBlocks,
       usedKeyId,
+      generationMetrics,
       tokenEstimate: estimateTokens(accumulated),
       taskId: task.taskId,
     };
@@ -883,7 +1292,15 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
       toolActivities: finalMsg.toolActivities,
       generatedArtifacts: finalMsg.generatedArtifacts,
       uiBlocks: finalMsg.uiBlocks,
+      generationMetrics: finalMsg.generationMetrics,
     });
+
+    if (curSettings.voiceAndServer.ttsEnabled && accumulated.trim()) {
+      void speakText(accumulated, {
+        language: resolveSpeechLanguage(curSettings.voiceAndServer.spokenLanguage, curLang),
+        rate: activePal?.voiceRate ?? 1.0,
+      });
+    }
 
     const latestConv = useAppStore.getState().conversations.find((c) => c.id === conversationId);
     if (latestConv) {
@@ -912,6 +1329,7 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
           content: accumulated,
           uiBlocks: parsedBlocks.length > 0 ? parsedBlocks : liveUiBlocks,
           usedKeyId,
+          generationMetrics,
           taskId: task.taskId,
         };
         await dbStorage.saveMessage(partialMsg);
@@ -948,4 +1366,3 @@ async function runAssistantStream(conversationId: string, attachedFiles: StoredF
     useAppStore.setState({ isGenerating: false, abortController: null });
   }
 }
-

@@ -1,14 +1,4 @@
-/**
- * Phase 3 Inference Architecture Contracts.
- *
- * Architectural invariants:
- * 1. Physical Memory Isolation: Each Android device retains its own physical RAM.
- *    RAM is NEVER pooled across devices into unified memory.
- * 2. mmap Semantics: Memory mapping (mmap) maps file pages from storage into virtual
- *    address space on demand; it does NOT convert flash storage into physical RAM.
- * 3. Honest Readiness: Native llama.cpp GGUF execution and distributed layer
- *    scheduling are implemented and verified in Phase 3, not claimed in Phase 1.
- */
+import type { GgufByteRange, GgufParsedHeader } from '@/src/inference/ggufParser';
 
 export interface GgufHeaderSummary {
   validMagic: boolean;
@@ -25,8 +15,28 @@ export interface ModelLoadResult {
 
 export interface LayerAssignment {
   nodeId: string;
+  deviceName: string;
+  role: 'coordinator' | 'worker';
   startLayer: number;
   endLayer: number;
+  layerCount: number;
+  estimatedRamMb: number;
+  computeScore: number;
+  byteRanges: GgufByteRange[];
+  totalRequiredBytes: number;
+  rpcEndpoint?: string | null;
+}
+
+export interface ClusterNodeCapacityInput {
+  nodeId: string;
+  deviceName?: string;
+  role?: 'coordinator' | 'worker';
+  freeRamMb: number | null;
+  cpuLogicalCores?: number | null;
+  thermalCelsius?: number | null;
+  batteryCharging?: boolean | null;
+  measuredTokensPerSec?: number | null;
+  rpcEndpoint?: string | null;
 }
 
 export interface ModelShardCache {
@@ -35,7 +45,12 @@ export interface ModelShardCache {
 }
 
 export interface LayerScheduler {
-  planLayers(totalLayers: number, availableNodes: { nodeId: string; freeRamMb: number | null }[]): LayerAssignment[];
+  planLayers(
+    totalLayers: number,
+    availableNodes: ClusterNodeCapacityInput[],
+    modelSizeBytes?: number,
+    parsedHeader?: GgufParsedHeader
+  ): LayerAssignment[];
 }
 
 export interface TensorPartitioner {
@@ -59,7 +74,7 @@ export interface ModelShardManager {
 
 export interface InferenceEngine {
   readonly backendName: 'llama.cpp';
-  readonly phaseReady: false;
+  readonly phaseReady: boolean;
   generate(prompt: string): AsyncGenerator<string, void, unknown>;
   stop(): Promise<void>;
 }

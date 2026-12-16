@@ -24,6 +24,8 @@ import {
 import { useAppStore } from '@/src/stores/useAppStore';
 import { liveClusterClient } from '@/src/realtime/LiveStateManager';
 import { eventBus } from '@/src/realtime/EventBus';
+import { distributedInferenceCoordinator } from '@/src/inference/DistributedInferenceCoordinator';
+import { localLlamaRuntime } from '@/src/inference/LocalLlamaRuntime';
 import type {
   ClusterEventEntry,
   ClusterNode,
@@ -36,14 +38,16 @@ import { t } from '@/src/utils/i18n';
 
 export function MultiDevicePage() {
   const lang = useAppStore((s) => s.settings.language);
+  const llamaInit = useAppStore((s) => s.settings.llamaInit);
+  const updateLlamaInit = useAppStore((s) => s.updateLlamaInit);
   const [clusterState, setClusterState] = useState<ClusterServerState>(liveClusterClient.getState());
   const [workerConsent, setWorkerConsent] = useState<boolean>(liveClusterClient.getWorkerConsent());
   const [pairingInput, setPairingInput] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
   const [dispatchModalOpen, setDispatchModalOpen] = useState(false);
   const [selectedTargetNodeId, setSelectedTargetNodeId] = useState<string>('');
-  const [taskKind, setTaskKind] = useState<ClusterTask['kind']>('hash_sha256');
-  const [taskPayloadText, setTaskPayloadText] = useState('AetherNet AI Distributed Compute');
+  const [taskKind, setTaskKind] = useState<ClusterTask['kind']>('echo_benchmark');
+  const [taskPayloadText, setTaskPayloadText] = useState('AetherNet AI Distributed llama.cpp');
 
   const [resources, setResources] = useState<LocalResourceSnapshot | null>(null);
   const [network, setNetwork] = useState<NetworkSnapshot | null>(null);
@@ -60,7 +64,6 @@ export function MultiDevicePage() {
   useEffect(() => {
     void sampleTelemetry();
 
-    // Listen to real-time cluster state updates
     const unsubState = eventBus.on('cluster:state', (nextState) => {
       setClusterState(nextState);
     });
@@ -114,13 +117,19 @@ export function MultiDevicePage() {
       targetNodeId: selectedTargetNodeId,
       kind: taskKind,
       title:
-        taskKind === 'hash_sha256'
-          ? 'حساب بصمة SHA-256'
-          : taskKind === 'text_stats'
-            ? 'إحصاء كلمات ونصوص'
-            : 'تحقق من بنية JSON',
+        taskKind === 'echo_benchmark'
+          ? 'قياس سرعة llama.cpp'
+          : taskKind === 'llama_chunk_eval'
+            ? 'معالجة مقطع GGUF محلي'
+            : taskKind === 'hash_sha256'
+              ? 'حساب بصمة SHA-256'
+              : taskKind === 'text_stats'
+                ? 'إحصاء كلمات ونصوص'
+                : 'تحقق من بنية JSON',
       payload: {
         text: taskPayloadText,
+        chunkText: taskPayloadText,
+        question: 'Summarize briefly',
         json: taskPayloadText,
       },
     });
@@ -128,6 +137,26 @@ export function MultiDevicePage() {
   };
 
   const unavailableLabel = lang === 'ar' ? 'غير متاح في بيئة المتصفح' : 'Unavailable in browser runtime';
+  const loadedRt = localLlamaRuntime.getState();
+  const activeNodes = clusterState.nodes.filter((n) => n.authenticated && n.consentGranted && n.state !== 'offline');
+  const layerPlan = distributedInferenceCoordinator.layerScheduler.planLayers(
+    loadedRt.nLayerLoaded || loadedRt.loadedModel?.layerCount || 24,
+    activeNodes.map((n) => ({
+      nodeId: n.nodeId,
+      deviceName: n.deviceName,
+      role: n.role,
+      freeRamMb:
+        n.resources?.ramAvailableMb ??
+        (n.resources?.deviceMemoryApproxGb ? n.resources.deviceMemoryApproxGb * 700 : 2048),
+      cpuLogicalCores: n.resources?.cpuLogicalCores,
+      thermalCelsius: n.resources?.thermalCelsius,
+      batteryCharging: n.resources?.batteryCharging,
+      measuredTokensPerSec: n.measuredTokensPerSec,
+      rpcEndpoint: n.rpcEndpoint,
+    })),
+    loadedRt.loadedModel?.sizeBytes ?? 800 * 1024 * 1024,
+    loadedRt.loadedModel ? localLlamaRuntime.getParsedHeader(loadedRt.loadedModel.id) : undefined
+  );
 
   return (
     <div className="flex-1 overflow-y-auto px-4 py-6 sm:px-8">
@@ -146,13 +175,80 @@ export function MultiDevicePage() {
             <button
               type="button"
               onClick={() => void sampleTelemetry()}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 shadow-xs transition hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 shadow-xs transition hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
             >
               <RefreshCw className="h-4 w-4" />
               <span>{lang === 'ar' ? 'تحديث القياسات' : 'Refresh Telemetry'}</span>
             </button>
           </div>
         </div>
+
+        {/* Section 0: Single-Phone vs Distributed llama.cpp Layer Plan */}
+        <section className="rounded-2xl border border-teal-200 bg-white p-5 shadow-xs dark:border-teal-900/50 dark:bg-slate-900/90">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                {t(lang, 'architectureReadiness')}
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                {t(lang, 'honestRamNote')}
+              </p>
+            </div>
+            <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
+              <button
+                type="button"
+                onClick={() => void updateLlamaInit({ distributedStrategy: 'single_only' })}
+                className={`min-h-[36px] rounded-lg px-3 text-xs font-semibold ${
+                  llamaInit.distributedStrategy === 'single_only'
+                    ? 'bg-slate-900 text-white dark:bg-teal-600'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                {lang === 'ar' ? 'هاتف واحد' : 'Single Phone'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void updateLlamaInit({ distributedStrategy: 'auto' })}
+                className={`min-h-[36px] rounded-lg px-3 text-xs font-semibold ${
+                  llamaInit.distributedStrategy !== 'single_only'
+                    ? 'bg-teal-700 text-white'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                {lang === 'ar' ? 'توزيع الهواتف تلقائياً' : 'Distributed Auto'}
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-4 space-y-2">
+            {layerPlan.length === 0 ? (
+              <div className="rounded-xl bg-slate-50 p-3 text-xs text-slate-600 dark:bg-slate-800/60 dark:text-slate-300">
+                {lang === 'ar'
+                  ? 'يعمل النموذج حالياً في وضع الهاتف الواحد (Single Phone) دون تحميل كامل الملف في RAM.'
+                  : 'Currently running in single-phone demand-paged mode.'}
+              </div>
+            ) : (
+              layerPlan.map((assign) => (
+                <div
+                  key={assign.nodeId}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-950/60"
+                >
+                  <div className="font-bold text-slate-900 dark:text-white">
+                    {assign.deviceName} ({assign.role === 'coordinator' ? (lang === 'ar' ? 'منسق' : 'Coordinator') : (lang === 'ar' ? 'مساعد' : 'Worker')})
+                  </div>
+                  <div className="flex items-center gap-3 text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                    <span className="rounded-md bg-teal-100 px-2 py-0.5 font-bold text-teal-800 dark:bg-teal-950 dark:text-teal-300">
+                      Layers {assign.startLayer}–{assign.endLayer}
+                    </span>
+                    <span>
+                      {assign.estimatedRamMb} MB · {assign.byteRanges.length} GGUF slices ({(assign.totalRequiredBytes / (1024 * 1024)).toFixed(1)} MB)
+                    </span>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </section>
 
         {/* Section 1: Coordinator Server Control */}
         <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900/80">
@@ -588,6 +684,8 @@ export function MultiDevicePage() {
                   onChange={(e) => setTaskKind(e.target.value as ClusterTask['kind'])}
                   className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
                 >
+                  <option value="echo_benchmark">llama.cpp Worker Benchmark (قياس سرعة الجهاز المساعد)</option>
+                  <option value="llama_chunk_eval">llama.cpp Context Chunk Eval (معالجة مقطع نصي محلي)</option>
                   <option value="hash_sha256">SHA-256 Digest (حساب البصمة الرقمية)</option>
                   <option value="text_stats">Text & Word Statistics (إحصاء الكلمات والنصوص)</option>
                   <option value="json_validate">JSON Syntax Validation (التحقق من صحة JSON)</option>

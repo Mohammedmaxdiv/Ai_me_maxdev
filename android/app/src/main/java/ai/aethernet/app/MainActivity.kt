@@ -9,6 +9,8 @@ class MainActivity : BridgeActivity() {
         registerPlugin(AetherSafPlugin::class.java)
         registerPlugin(AetherDeviceTelemetryPlugin::class.java)
         registerPlugin(AetherLanClusterPlugin::class.java)
+        registerPlugin(AetherLlamaPlugin::class.java)
+        registerPlugin(AetherVoicePlugin::class.java)
         super.onCreate(savedInstanceState)
     }
 }

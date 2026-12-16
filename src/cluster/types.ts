@@ -5,18 +5,23 @@ export interface LocalResourceSnapshot {
   timestamp: number;
   cpuLogicalCores: number | null;
   cpuUsagePercent: number | null;
-  deviceMemoryApproxGb: number | null; // navigator.deviceMemory (coarse browser hint, NOT exact physical free RAM)
-  ramTotalMb: number | null; // Real native Android ActivityManager totalMem
-  ramAvailableMb: number | null; // Real native Android ActivityManager availMem
+  deviceMemoryApproxGb: number | null;
+  ramTotalMb: number | null;
+  ramAvailableMb: number | null;
   ramUsedMb: number | null;
   jsHeapUsedMb: number | null;
   jsHeapLimitMb: number | null;
   batteryLevelPercent: number | null;
   batteryCharging: boolean | null;
-  thermalCelsius: number | null; // Unavailable unless OS sensor permits reading
+  thermalCelsius: number | null;
   thermalStatusLabel?: string | null;
   wifiIpAddress?: string | null;
   platformLabel: string;
+  llamaWasmSupported?: boolean;
+  webGpuSupported?: boolean;
+  nativeLlamaLoaded?: boolean;
+  nativeRpcPort?: number | null;
+  loadedLocalModelName?: string | null;
 }
 
 export interface NetworkSnapshot {
@@ -44,18 +49,30 @@ export interface ClusterNode {
   lastHeartbeatAt: number;
   isLocalDevice: boolean;
   workerSoftwareVerified: boolean;
+  rpcEndpoint?: string | null;
+  loadedModelId?: string | null;
+  measuredTokensPerSec?: number | null;
 }
 
 export interface ClusterTask {
   taskId: string;
   title: string;
-  kind: 'hash_sha256' | 'text_stats' | 'json_validate' | 'archive_audit' | 'echo_benchmark';
+  kind:
+    | 'hash_sha256'
+    | 'text_stats'
+    | 'json_validate'
+    | 'archive_audit'
+    | 'echo_benchmark'
+    | 'llama_spec_draft'
+    | 'llama_chunk_eval'
+    | 'llama_shard_sync';
   payloadSummary: string;
   targetNodeId: string;
   targetNodeName?: string;
   status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
   progressPercent: number | null;
   resultSummary?: string;
+  resultData?: Record<string, unknown>;
   error?: string;
   createdAt: number;
   completedAt?: number;

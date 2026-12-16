@@ -161,6 +161,7 @@ class ClusterHubService {
   }
 
   dispatchTask(params: {
+    taskId?: string;
     targetNodeId: string;
     kind: ClusterTask['kind'];
     title: string;
@@ -176,7 +177,7 @@ class ClusterHubService {
     }
 
     const task: ClusterTask = {
-      taskId: crypto.randomUUID(),
+      taskId: params.taskId?.trim() || crypto.randomUUID(),
       title: params.title,
       kind: params.kind,
       payloadSummary: JSON.stringify(params.payload).slice(0, 140),
@@ -268,6 +269,8 @@ class ClusterHubService {
               lastHeartbeatAt: Date.now(),
               isLocalDevice: false,
               workerSoftwareVerified: true,
+              loadedModelId: typeof msg.loadedModelId === 'string' ? msg.loadedModelId : null,
+              measuredTokensPerSec: typeof msg.measuredTokensPerSec === 'number' ? msg.measuredTokensPerSec : null,
             };
 
             if (!this.coordinatorNodeId && record.role === 'coordinator') {
@@ -351,6 +354,15 @@ class ClusterHubService {
             if (node) {
               node.resources = (msg.resources as LocalResourceSnapshot) ?? node.resources;
               node.network = (msg.network as NetworkSnapshot) ?? node.network;
+              if (typeof msg.consentGranted === 'boolean') {
+                node.consentGranted = msg.consentGranted;
+              }
+              if (msg.loadedModelId !== undefined) {
+                node.loadedModelId = typeof msg.loadedModelId === 'string' ? msg.loadedModelId : null;
+              }
+              if (msg.measuredTokensPerSec !== undefined) {
+                node.measuredTokensPerSec = typeof msg.measuredTokensPerSec === 'number' ? msg.measuredTokensPerSec : null;
+              }
               node.lastHeartbeatAt = Date.now();
               this.nodes.set(boundNodeId, node);
               const rec = this.sockets.get(boundNodeId);
@@ -368,6 +380,7 @@ class ClusterHubService {
           if (msgType === 'task:dispatch') {
             try {
               this.dispatchTask({
+                taskId: typeof msg.taskId === 'string' ? msg.taskId : undefined,
                 targetNodeId: String(msg.targetNodeId || ''),
                 kind: (msg.kind as ClusterTask['kind']) || 'text_stats',
                 title: String(msg.title || 'مهمة موزعة').slice(0, 120),
@@ -410,6 +423,9 @@ class ClusterHubService {
               task.status = ok ? 'completed' : 'failed';
               task.progressPercent = ok ? 100 : task.progressPercent;
               task.resultSummary = ok ? String(msg.resultSummary || '') : undefined;
+              if (msg.resultData && typeof msg.resultData === 'object') {
+                task.resultData = msg.resultData as Record<string, unknown>;
+              }
               task.error = !ok ? String(msg.error || 'فشل التنفيذ') : undefined;
               task.completedAt = Date.now();
               this.tasks.set(taskId, task);
