@@ -1,17 +1,11 @@
+import { saveBlobToSafOrDownloads } from '@/src/services/androidStorageBridge';
+
 /**
  * Client-side device download & offline file generation helper.
- * Works on Web browsers and Android WebView/Capacitor.
+ * Routes to Android SAF / MediaStore Downloads on Capacitor APK or browser download on Web.
  */
-export function triggerDeviceDownload(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.rel = 'noopener';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 4000);
+export async function triggerDeviceDownload(blob: Blob, filename: string): Promise<void> {
+  await saveBlobToSafOrDownloads({ blob, filename });
 }
 
 export async function downloadArtifactFromServerOrBlob(params: {
@@ -20,7 +14,7 @@ export async function downloadArtifactFromServerOrBlob(params: {
   filename: string;
 }) {
   if (params.rawBlob) {
-    triggerDeviceDownload(params.rawBlob, params.filename);
+    await triggerDeviceDownload(params.rawBlob, params.filename);
     return;
   }
   if (params.downloadUrl) {
@@ -29,6 +23,6 @@ export async function downloadArtifactFromServerOrBlob(params: {
       throw new Error(`Download failed (${res.status})`);
     }
     const blob = await res.blob();
-    triggerDeviceDownload(blob, params.filename);
+    await triggerDeviceDownload(blob, params.filename);
   }
 }

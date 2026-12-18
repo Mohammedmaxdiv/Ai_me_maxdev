@@ -14,6 +14,12 @@ import {
   evaluateRamFit,
   extractQuantLabel,
 } from '../src/services/huggingFaceService.ts';
+import {
+  buildLlamaLoadProfiles,
+  detectIsMoeModel,
+} from '../src/inference/LocalLlamaRuntime.ts';
+import { SmartModelStorageBackend } from '../src/inference/modelCacheBackend.ts';
+import type { LlamaInitConfig, LocalModelEntry } from '../src/types/index.ts';
 import { clusterHub } from '../server/clusterHub.ts';
 import { createServerApp } from '../server.ts';
 
@@ -261,4 +267,70 @@ test('Hugging Face proxy routes enforce SSRF allowlist and repo format validatio
   } finally {
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }
+});
+
+test('LocalLlamaRuntime load profiles enforce n_parallel=1, gate moe_disk to MoE, and generate CPU/low-RAM fallbacks', () => {
+  const denseModel: LocalModelEntry = {
+    id: 'local-qwen-1.5b',
+    name: 'Qwen2.5-1.5B',
+    family: 'Qwen3.5',
+    sourceKind: 'local_file',
+    fileName: 'qwen2.5-1.5b-q4_k_m.gguf',
+    sizeBytes: 980 * 1024 * 1024,
+    architecture: 'qwen2',
+    isDownloaded: true,
+    createdAt: Date.now(),
+  };
+
+  const moeModel: LocalModelEntry = {
+    ...denseModel,
+    id: 'local-mixtral-moe',
+    name: 'Mixtral-MoE',
+    architecture: 'qwen2moe',
+  };
+
+  const initConfig: LlamaInitConfig = {
+    hardwareBackend: 'auto',
+    distributedStrategy: 'auto',
+    nCtx: 2048,
+    nBatch: 256,
+    nThreads: 4,
+    nGpuLayers: 99,
+    kvCacheType: 'q8_0',
+    flashAttn: true,
+    useMmap: true,
+    useMlock: false,
+    moeDiskStreaming: true,
+    repackWeights: true,
+    autoOffloadBackground: true,
+    autoNavigateToChat: true,
+  };
+
+  assert.equal(detectIsMoeModel(undefined, denseModel), false);
+  assert.equal(detectIsMoeModel(undefined, moeModel), true);
+
+  const denseProfiles = buildLlamaLoadProfiles(denseModel, initConfig, { threads: 4 });
+  assert.equal(denseProfiles.length, 3);
+  assert.equal(denseProfiles[0].params.n_parallel, 1);
+  assert.equal(denseProfiles[0].params.moe_disk, undefined);
+
+  assert.equal(denseProfiles[1].label, 'safe_cpu_compat');
+  assert.equal(denseProfiles[1].params.n_gpu_layers, 0);
+  assert.equal(denseProfiles[1].params.cache_type_k, 'f16');
+  assert.equal(denseProfiles[1].params.flash_attn, false);
+
+  assert.equal(denseProfiles[2].label, 'low_ram_rescue');
+  assert.equal(denseProfiles[2].params.n_ctx, 1024);
+  assert.equal(denseProfiles[2].params.n_threads, 2);
+  assert.equal(denseProfiles[2].params.n_batch, 128);
+
+  const moeProfiles = buildLlamaLoadProfiles(moeModel, initConfig, { threads: 4 });
+  assert.equal(moeProfiles[0].params.moe_disk, true);
+  assert.equal(moeProfiles[0].params.moe_cache_mib, 256);
+});
+
+test('SmartModelStorageBackend disables OPFS safely when Worker sync access handle is unavailable', async () => {
+  const backend = new SmartModelStorageBackend();
+  const canOpfs = await (backend as unknown as { canUseOpfs: () => Promise<boolean> }).canUseOpfs();
+  assert.equal(canOpfs, false);
 });

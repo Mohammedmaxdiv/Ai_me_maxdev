@@ -14,6 +14,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useAppStore } from '@/src/stores/useAppStore';
+import { triggerDeviceDownload } from '@/src/services/fileCreator';
 import { t } from '@/src/utils/i18n';
 
 function TogglePill({
@@ -94,12 +95,7 @@ export function SettingsPage() {
   const handleExportChats = () => {
     const json = exportConversationsJson();
     const blob = new Blob([json], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `aethernet-conversations-${Date.now()}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    void triggerDeviceDownload(blob, `aethernet-conversations-${Date.now()}.json`);
   };
 
   return (

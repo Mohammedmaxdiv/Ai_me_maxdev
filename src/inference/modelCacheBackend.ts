@@ -245,15 +245,75 @@ export class SmartModelStorageBackend implements StorageBackend {
     if (!this.probePromise) {
       this.probePromise = (async () => {
         try {
+          if (typeof Worker === 'undefined' || typeof Blob === 'undefined' || typeof URL.createObjectURL !== 'function') {
+            this.opfsDisabled = true;
+            return false;
+          }
           const root = await navigator.storage.getDirectory();
           const dir = await root.getDirectoryHandle('cache', { create: true });
-          const testFile = await dir.getFileHandle('__aethernet_probe__', { create: true });
-          if (typeof testFile.createWritable === 'function') {
-            const w = await testFile.createWritable();
-            await w.write(new Uint8Array([1]));
-            await w.close();
-          }
+
+          // @wllama/wllama OPFSBackend writes inside a Worker via FileSystemFileHandle.createSyncAccessHandle().
+          // Verify that createSyncAccessHandle works inside a Worker before trusting OPFS.
+          const hasWorkerSyncAccess = await new Promise<boolean>((resolve) => {
+            const probeCode = `
+              onmessage = async () => {
+                let handle;
+                try {
+                  const r = await navigator.storage.getDirectory();
+                  const d = await r.getDirectoryHandle('cache', { create: true });
+                  const f = await d.getFileHandle('__aethernet_probe__', { create: true });
+                  if (typeof f.createSyncAccessHandle !== 'function') {
+                    postMessage({ ok: false });
+                    return;
+                  }
+                  handle = await f.createSyncAccessHandle();
+                  handle.truncate(0);
+                  handle.write(new Uint8Array([1]), { at: 0 });
+                  handle.flush();
+                  handle.close();
+                  postMessage({ ok: true });
+                } catch (e) {
+                  try { handle?.close(); } catch {}
+                  postMessage({ ok: false });
+                }
+              };
+            `;
+            let worker: Worker | null = null;
+            let blobUrl = '';
+            const timer = setTimeout(() => {
+              try { worker?.terminate(); } catch {}
+              if (blobUrl) URL.revokeObjectURL(blobUrl);
+              resolve(false);
+            }, 2500);
+            try {
+              blobUrl = URL.createObjectURL(new Blob([probeCode], { type: 'text/javascript' }));
+              worker = new Worker(blobUrl);
+              worker.onmessage = (evt) => {
+                clearTimeout(timer);
+                worker?.terminate();
+                URL.revokeObjectURL(blobUrl);
+                resolve(Boolean(evt.data?.ok));
+              };
+              worker.onerror = () => {
+                clearTimeout(timer);
+                worker?.terminate();
+                URL.revokeObjectURL(blobUrl);
+                resolve(false);
+              };
+              worker.postMessage('probe');
+            } catch {
+              clearTimeout(timer);
+              try { worker?.terminate(); } catch {}
+              if (blobUrl) URL.revokeObjectURL(blobUrl);
+              resolve(false);
+            }
+          });
+
           await dir.removeEntry('__aethernet_probe__').catch(() => {});
+          if (!hasWorkerSyncAccess) {
+            this.opfsDisabled = true;
+            return false;
+          }
           return true;
         } catch {
           this.opfsDisabled = true;

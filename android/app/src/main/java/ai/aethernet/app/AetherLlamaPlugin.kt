@@ -23,6 +23,13 @@ class AetherLlamaPlugin : Plugin() {
     private var localApiRunning = false
     private var localApiPort = 8080
 
+    private val ioExecutor = java.util.concurrent.Executors.newCachedThreadPool()
+
+    override fun handleOnDestroy() {
+        ioExecutor.shutdownNow()
+        super.handleOnDestroy()
+    }
+
     @PluginMethod
     fun getNativeLlamaCapabilities(call: PluginCall) {
         val abis = Build.SUPPORTED_ABIS.joinToString(",")
@@ -66,12 +73,35 @@ class AetherLlamaPlugin : Plugin() {
 
         var displayName = "model.gguf"
         var sizeBytes = 0L
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                if (nameIdx >= 0) displayName = cursor.getString(nameIdx) ?: displayName
-                if (sizeIdx >= 0) sizeBytes = cursor.getLong(sizeIdx)
+        try {
+            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        displayName = cursor.getString(nameIdx) ?: displayName
+                    }
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        sizeBytes = cursor.getLong(sizeIdx)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        if (sizeBytes <= 0L) {
+            try {
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    val stat = pfd.statSize
+                    if (stat > 0L) {
+                        sizeBytes = stat
+                    } else {
+                        FileInputStream(pfd.fileDescriptor).use { fis ->
+                            sizeBytes = fis.channel.size()
+                        }
+                    }
+                }
+            } catch (_: Exception) {
             }
         }
 
@@ -85,7 +115,7 @@ class AetherLlamaPlugin : Plugin() {
 
     /**
      * Demand-paged byte-range reader: reads ONLY the requested GGUF slice [offset..offset+length)
-     * using FileChannel positional read instead of loading multi-gigabyte models into RAM.
+     * on a background I/O thread using FileChannel positional read instead of loading multi-GB models into RAM.
      */
     @PluginMethod
     fun readSafFileSlice(call: PluginCall) {
@@ -98,29 +128,33 @@ class AetherLlamaPlugin : Plugin() {
             return
         }
 
-        try {
-            val uri = Uri.parse(uriStr)
-            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                FileInputStream(pfd.fileDescriptor).use { fis ->
-                    val channel: FileChannel = fis.channel
-                    val buffer = ByteBuffer.allocate(length)
-                    var totalRead = 0
-                    while (totalRead < length) {
-                        val read = channel.read(buffer, offset + totalRead)
-                        if (read <= 0) break
-                        totalRead += read
+        ioExecutor.execute {
+            try {
+                val uri = Uri.parse(uriStr)
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    FileInputStream(pfd.fileDescriptor).use { fis ->
+                        val channel: FileChannel = fis.channel
+                        val buffer = ByteBuffer.allocate(length)
+                        var totalRead = 0
+                        while (totalRead < length) {
+                            val read = channel.read(buffer, offset + totalRead)
+                            if (read <= 0) break
+                            totalRead += read
+                        }
+                        val sliced = ByteArray(totalRead)
+                        buffer.flip()
+                        buffer.get(sliced, 0, totalRead)
+                        val res = JSObject()
+                        res.put("base64", Base64.encodeToString(sliced, Base64.NO_WRAP))
+                        res.put("bytesRead", totalRead)
+                        call.resolve(res)
                     }
-                    val sliced = ByteArray(totalRead)
-                    buffer.flip()
-                    buffer.get(sliced, 0, totalRead)
-                    val res = JSObject()
-                    res.put("base64", Base64.encodeToString(sliced, Base64.NO_WRAP))
-                    res.put("bytesRead", totalRead)
-                    call.resolve(res)
-                }
-            } ?: call.reject("Unable to open FileDescriptor for URI")
-        } catch (e: Exception) {
-            call.reject("Failed to read GGUF slice: ${e.message}", e)
+                } ?: call.reject("Unable to open FileDescriptor for URI")
+            } catch (se: SecurityException) {
+                call.reject("SAF_PERMISSION_REVOKED: ${se.message}", se)
+            } catch (e: Exception) {
+                call.reject("Failed to read GGUF slice: ${e.message}", e)
+            }
         }
     }
 

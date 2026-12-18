@@ -51,6 +51,7 @@ class LiveClusterClient {
 
   private localNodeId = this.loadOrCreateNodeId();
   private localDeviceName = this.detectDeviceName();
+  private customCoordinatorHost = this.loadCustomCoordinatorHost();
   private workerConsent = false;
   private localApiServingEnabled = false;
   private peerToken: string | null = null;
@@ -99,6 +100,63 @@ class LiveClusterClient {
       return 'حاسوب / متصفح (AetherNet)';
     }
     return 'جهاز محلي';
+  }
+
+  private loadCustomCoordinatorHost(): string {
+    if (typeof localStorage !== 'undefined') {
+      return (localStorage.getItem('aethernet_cluster_host') || '').trim();
+    }
+    return '';
+  }
+
+  getCoordinatorHost(): string {
+    return this.customCoordinatorHost;
+  }
+
+  setCoordinatorHost(rawHost: string) {
+    const cleaned = rawHost
+      .trim()
+      .replace(/^wss?:\/\//i, (m) => m.toLowerCase())
+      .replace(/\/ws\/aethernet\/?$/i, '')
+      .replace(/\/+$/, '');
+    this.customCoordinatorHost = cleaned;
+    if (typeof localStorage !== 'undefined') {
+      try {
+        if (cleaned) {
+          localStorage.setItem('aethernet_cluster_host', cleaned);
+        } else {
+          localStorage.removeItem('aethernet_cluster_host');
+        }
+      } catch {}
+    }
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {}
+      this.ws = null;
+    }
+    this.attempt = 0;
+    this.connect();
+  }
+
+  async scanNativeLanPeers(): Promise<Array<{ name: string; host: string; port: number }>> {
+    const cap =
+      typeof window !== 'undefined'
+        ? (window as unknown as { Capacitor?: CapacitorPluginsGlobal }).Capacitor
+        : undefined;
+    if (!cap?.isNativePlatform?.() || !cap.Plugins?.AetherLanCluster?.discoverPeers) {
+      return [];
+    }
+    try {
+      const initial = await cap.Plugins.AetherLanCluster.discoverPeers();
+      await new Promise((r) => setTimeout(r, 900));
+      const latest = cap.Plugins.AetherLanCluster.getDiscoveredPeers
+        ? await cap.Plugins.AetherLanCluster.getDiscoveredPeers()
+        : initial;
+      return latest.peers ?? [];
+    } catch {
+      return [];
+    }
   }
 
   getState(): ClusterServerState {
@@ -249,8 +307,25 @@ class LiveClusterClient {
     }
 
     this.closedExplicitly = false;
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws/aethernet`;
+    let wsUrl: string;
+    const configured = this.customCoordinatorHost;
+    if (configured) {
+      if (configured.startsWith('ws://') || configured.startsWith('wss://')) {
+        wsUrl = `${configured}/ws/aethernet`;
+      } else if (configured.startsWith('https://')) {
+        wsUrl = `wss://${configured.slice('https://'.length)}/ws/aethernet`;
+      } else if (configured.startsWith('http://')) {
+        wsUrl = `ws://${configured.slice('http://'.length)}/ws/aethernet`;
+      } else {
+        const useWss =
+          window.location.protocol === 'https:' &&
+          configured === window.location.host;
+        wsUrl = `${useWss ? 'wss:' : 'ws:'}//${configured}/ws/aethernet`;
+      }
+    } else {
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      wsUrl = `${protocol}//${window.location.host}/ws/aethernet`;
+    }
 
     try {
       this.ws = new WebSocket(wsUrl);

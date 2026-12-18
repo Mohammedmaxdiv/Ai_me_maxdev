@@ -76,6 +76,19 @@ test('Strict Error Translator: eliminates all raw JSON and technical traces, ret
   // Test case 5: SSRF blocked
   const ssrfError = formatUserErrorMessage('BLOCKED restricted internal host 127.0.0.1', 'ar');
   assert.ok(ssrfError.includes('تم منع فتح هذا الرابط لأسباب أمنية'));
+
+  // Test case 6: Local llama.cpp / WASM OOM, SAF permission revoked, 4GB limit, microphone
+  const oomError = formatUserErrorMessage('RuntimeError: memory access out of bounds / Out of memory', 'ar');
+  assert.ok(oomError.includes('نفدت ذاكرة RAM'));
+
+  const safError = formatUserErrorMessage('SAF_PERMISSION_REVOKED: cannot open fd', 'ar');
+  assert.ok(safError.includes('Android SAF'));
+
+  const fourGbError = formatUserErrorMessage('Model shard bigger than 4GB cannot fit wasm32', 'ar');
+  assert.ok(fourGbError.includes('4 جيجابايت'));
+
+  const micError = formatUserErrorMessage('RECORD_AUDIO permission denied', 'ar');
+  assert.ok(micError.includes('الميكروفون'));
 });
 
 test('Interactive UI Protocol: extracts and sanitizes blocks preventing XSS and unsafe URLs', () => {

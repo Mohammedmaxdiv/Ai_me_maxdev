@@ -47,14 +47,14 @@ export const DEFAULT_LLAMA_INIT: LlamaInitConfig = {
   hardwareBackend: 'auto',
   nCtx: 2048,
   nThreads: 4,
-  nBatch: 512,
+  nBatch: 256,
   nGpuLayers: 99,
   kvCacheType: 'q8_0',
   flashAttn: true,
   useMmap: true,
   useMlock: false,
   repackWeights: true,
-  moeDiskStreaming: true,
+  moeDiskStreaming: false,
   autoOffloadBackground: true,
   autoNavigateToChat: true,
   distributedStrategy: 'auto',
@@ -173,7 +173,10 @@ interface AppState {
   setTheme: (theme: AppTheme) => Promise<void>;
 
   // Local GGUF Models & Benchmarking
-  importLocalGgufFiles: (rawFiles: Blob[], opts?: { safUri?: string; names?: string[] }) => Promise<LocalModelEntry | null>;
+  importLocalGgufFiles: (
+    rawFiles: Blob[],
+    opts?: { safUri?: string; names?: string[]; reattachForModelId?: string }
+  ) => Promise<LocalModelEntry | null>;
   addCatalogOrHfModel: (entry: LocalModelEntry) => Promise<void>;
   downloadHfModel: (model: LocalModelEntry) => Promise<void>;
   cancelDownloadHfModel: () => void;
@@ -461,7 +464,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     const header = await localLlamaRuntime.inspectLocalFiles(sortedBlobs);
     const totalSize = sortedBlobs.reduce((sum, f) => sum + f.size, 0);
     const cleanBaseName = firstName.replace(/-\d+-of-\d+\.gguf$/i, '.gguf');
-    const modelId = `local-${cleanBaseName.replace(/[^a-zA-Z0-9._-]/g, '_')}-${sortedBlobs[0].size}`;
+    const existingTarget = opts?.reattachForModelId
+      ? get().localModels.find((m) => m.id === opts.reattachForModelId)
+      : undefined;
+    const modelId =
+      existingTarget?.id ?? `local-${cleanBaseName.replace(/[^a-zA-Z0-9._-]/g, '_')}-${sortedBlobs[0].size}`;
 
     const lang = get().settings.language;
     const persisted = opts?.safUri
@@ -480,13 +487,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       layerCount: header.layerCount ?? undefined,
       contextLength: header.contextLength ?? undefined,
       embeddingLength: header.embeddingLength ?? undefined,
-      isDownloaded: true,
+      isDownloaded: Boolean(opts?.safUri || persisted),
       localFileRef: opts?.safUri ? 'saf_uri' : persisted ? 'indexeddb' : 'picker_handle',
       safUri: opts?.safUri,
       shardCount: sortedBlobs.length,
       descriptionAr: `ملف محلي على جهازك (${header.architecture ?? 'gguf'} · ${header.layerCount ?? '?'} طبقة)`,
       descriptionEn: `Local GGUF on device (${header.architecture ?? 'gguf'} · ${header.layerCount ?? '?'} layers)`,
-      createdAt: Date.now(),
+      createdAt: existingTarget?.createdAt ?? Date.now(),
     };
 
     localLlamaRuntime.registerLocalBlobs(entry.id, sortedBlobs, header);

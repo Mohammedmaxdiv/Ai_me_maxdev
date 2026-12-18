@@ -43,6 +43,9 @@ export function MultiDevicePage() {
   const [clusterState, setClusterState] = useState<ClusterServerState>(liveClusterClient.getState());
   const [workerConsent, setWorkerConsent] = useState<boolean>(liveClusterClient.getWorkerConsent());
   const [pairingInput, setPairingInput] = useState('');
+  const [coordinatorHostInput, setCoordinatorHostInput] = useState(() => liveClusterClient.getCoordinatorHost());
+  const [scanningLan, setScanningLan] = useState(false);
+  const [discoveredLanPeers, setDiscoveredLanPeers] = useState<Array<{ name: string; host: string; port: number }>>([]);
   const [copiedCode, setCopiedCode] = useState(false);
   const [dispatchModalOpen, setDispatchModalOpen] = useState(false);
   const [selectedTargetNodeId, setSelectedTargetNodeId] = useState<string>('');
@@ -76,12 +79,27 @@ export function MultiDevicePage() {
       setClusterState(liveClusterClient.getState());
     });
 
+    const unsubWs = eventBus.on('ws:status', () => {
+      setClusterState(liveClusterClient.getState());
+    });
+
     return () => {
       unsubState();
       unsubEvent();
       unsubTask();
+      unsubWs();
     };
   }, []);
+
+  const handleScanLanPeers = async () => {
+    setScanningLan(true);
+    try {
+      const peers = await liveClusterClient.scanNativeLanPeers();
+      setDiscoveredLanPeers(peers);
+    } finally {
+      setScanningLan(false);
+    }
+  };
 
   const handleToggleCoordinator = () => {
     if (clusterState.running) {
@@ -387,34 +405,106 @@ export function MultiDevicePage() {
             </label>
           </div>
 
-          {/* Join Coordinator as Worker form */}
-          <div className="mt-5 border-t border-slate-100 pt-5 dark:border-slate-800">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              {t(lang, 'joinAsWorker')}
-            </h3>
-            <div className="mt-3 flex flex-wrap items-center gap-2">
-              <input
-                type="text"
-                value={pairingInput}
-                onChange={(e) => setPairingInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                placeholder={t(lang, 'enterPairingCode')}
-                maxLength={6}
-                className="min-h-[44px] w-48 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 font-mono text-center text-sm font-semibold tracking-wider text-slate-900 placeholder-slate-400 focus:border-teal-600 focus:outline-hidden dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-              />
-              <button
-                type="button"
-                onClick={handleJoinWorker}
-                disabled={!workerConsent || pairingInput.trim().length !== 6}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 text-sm font-medium text-white transition hover:bg-slate-800 disabled:opacity-50 dark:bg-white dark:text-slate-950 dark:hover:bg-slate-100"
-              >
-                <Radio className="h-4 w-4" />
-                <span>{t(lang, 'joinAsWorker')}</span>
-              </button>
-              {!workerConsent && (
-                <span className="text-xs text-amber-600 dark:text-amber-400">
-                  {lang === 'ar' ? 'يتطلب تفعيل الموافقة أعلاه أولاً' : 'Requires enabling consent above first'}
+          {/* Join Coordinator as Worker & Custom LAN Coordinator Host */}
+          <div className="mt-5 space-y-4 border-t border-slate-100 pt-5 dark:border-slate-800">
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  {lang === 'ar' ? 'عنوان خادم التنسيق على الشبكة (LAN Host:Port)' : 'LAN Coordinator Address (Host:Port)'}
+                </h3>
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                    clusterState.wsConnected
+                      ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                      : 'bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                  }`}
+                >
+                  {clusterState.wsConnected
+                    ? lang === 'ar'
+                      ? 'متصل بالمنسق الحي'
+                      : 'WebSocket Connected'
+                    : lang === 'ar'
+                      ? 'في انتظار اتصال الشبكة'
+                      : 'WebSocket Standby'}
                 </span>
+              </div>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={coordinatorHostInput}
+                  onChange={(e) => setCoordinatorHostInput(e.target.value)}
+                  placeholder="192.168.1.15:3000"
+                  dir="ltr"
+                  className="min-h-[42px] flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 font-mono text-xs text-slate-900 placeholder-slate-400 focus:border-teal-600 focus:outline-hidden dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                />
+                <button
+                  type="button"
+                  onClick={() => liveClusterClient.setCoordinatorHost(coordinatorHostInput)}
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-teal-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-800"
+                >
+                  <Network className="h-3.5 w-3.5" />
+                  <span>{lang === 'ar' ? 'ربط العنوان' : 'Connect Host'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={scanningLan}
+                  onClick={() => void handleScanLanPeers()}
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                >
+                  <Wifi className="h-3.5 w-3.5 text-teal-600" />
+                  <span>{scanningLan ? (lang === 'ar' ? 'جارٍ المسح...' : 'Scanning...') : lang === 'ar' ? 'اكتشاف LAN' : 'Scan LAN'}</span>
+                </button>
+              </div>
+              {discoveredLanPeers.length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {discoveredLanPeers.map((peer) => {
+                    const addr = `${peer.host}:${peer.port}`;
+                    return (
+                      <button
+                        key={`${peer.name}-${addr}`}
+                        type="button"
+                        onClick={() => {
+                          setCoordinatorHostInput(addr);
+                          liveClusterClient.setCoordinatorHost(addr);
+                        }}
+                        className="rounded-lg border border-teal-200 bg-teal-50 px-2.5 py-1 text-xs font-medium text-teal-800 hover:bg-teal-100 dark:border-teal-800 dark:bg-teal-950/60 dark:text-teal-300"
+                      >
+                        {peer.name} ({addr})
+                      </button>
+                    );
+                  })}
+                </div>
               )}
+            </div>
+
+            <div>
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                {t(lang, 'joinAsWorker')}
+              </h3>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={pairingInput}
+                  onChange={(e) => setPairingInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder={t(lang, 'enterPairingCode')}
+                  maxLength={6}
+                  className="min-h-[44px] w-48 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 font-mono text-center text-sm font-semibold tracking-wider text-slate-900 placeholder-slate-400 focus:border-teal-600 focus:outline-hidden dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                />
+                <button
+                  type="button"
+                  onClick={handleJoinWorker}
+                  disabled={!workerConsent || pairingInput.trim().length !== 6}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 text-sm font-medium text-white transition hover:bg-slate-800 disabled:opacity-50 dark:bg-white dark:text-slate-950 dark:hover:bg-slate-100"
+                >
+                  <Radio className="h-4 w-4" />
+                  <span>{t(lang, 'joinAsWorker')}</span>
+                </button>
+                {!workerConsent && (
+                  <span className="text-xs text-amber-600 dark:text-amber-400">
+                    {lang === 'ar' ? 'يتطلب تفعيل الموافقة أعلاه أولاً' : 'Requires enabling consent above first'}
+                  </span>
+                )}
+              </div>
             </div>
           </div>
         </section>

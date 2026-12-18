@@ -1,4 +1,4 @@
-import { CacheManager, Wllama, LoggerWithoutDebug, type AssetsPathConfig } from '@wllama/wllama';
+import { Wllama, type AssetsPathConfig, type LoadModelParams, CacheManager } from '@wllama/wllama';
 import type {
   BenchmarkRunRecord,
   ChatMessage,
@@ -8,13 +8,131 @@ import type {
 } from '@/src/types';
 import { inspectGgufBlobHeader, type GgufParsedHeader } from '@/src/inference/ggufParser';
 import { smartModelStorageBackend } from '@/src/inference/modelCacheBackend';
-import { createSafBackedGgufBlob } from '@/src/services/safBridge';
+import { createSafBackedGgufBlob, SafBackedGgufBlob } from '@/src/services/safBridge';
 
 const WLLAMA_ASSETS: AssetsPathConfig = {
   default: '/wllama/wllama.wasm',
 };
 
 const MAX_PERSISTABLE_LOCAL_GGUF_BYTES = 512 * 1024 * 1024; // 512 MB cap for browser IndexedDB local file copy
+const WASM_SINGLE_SHARD_LIMIT_BYTES = 4 * 1024 * 1024 * 1024; // 4 GB limit for single unsplit GGUF in WASM32
+
+export interface LlamaLoadAttemptProfile {
+  label: string;
+  stageAr: string;
+  params: LoadModelParams;
+  webGpuAttempted: boolean;
+}
+
+export function detectIsMoeModel(header?: GgufParsedHeader, model?: LocalModelEntry): boolean {
+  const arch = (header?.architecture || model?.architecture || '').toLowerCase();
+  if (arch.includes('moe') || arch.includes('mixtral') || arch.includes('deepseek2') || arch.includes('qwen2moe') || arch.includes('qwen3moe')) {
+    return true;
+  }
+  if (header?.tensors?.some((t) => t.name.includes('ffn_gate_exps') || t.name.includes('ffn_up_exps'))) {
+    return true;
+  }
+  return false;
+}
+
+export function buildLlamaLoadProfiles(
+  model: LocalModelEntry,
+  initConfig: LlamaInitConfig,
+  opts: {
+    threads: number;
+    header?: GgufParsedHeader;
+    draftBlob?: Blob;
+  }
+): LlamaLoadAttemptProfile[] {
+  const isMoe = detectIsMoeModel(opts.header, model);
+  const requestedGpuLayers =
+    initConfig.hardwareBackend === 'cpu'
+      ? 0
+      : initConfig.hardwareBackend === 'webgpu'
+        ? 999
+        : initConfig.nGpuLayers;
+
+  const baseCtx = Math.max(512, initConfig.nCtx || 2048);
+  const baseBatch = Math.max(64, Math.min(512, initConfig.nBatch || 256));
+  const useMoeDisk = Boolean(initConfig.moeDiskStreaming && isMoe);
+
+  const primaryParams: LoadModelParams = {
+    n_ctx: baseCtx,
+    n_threads: opts.threads,
+    n_batch: baseBatch,
+    n_parallel: 1,
+    n_gpu_layers: requestedGpuLayers,
+    cache_type_k: initConfig.kvCacheType,
+    cache_type_v: initConfig.kvCacheType,
+    flash_attn: initConfig.flashAttn,
+    moe_disk: useMoeDisk || undefined,
+    moe_cache_mib: useMoeDisk ? 256 : undefined,
+    spec_draft_model: opts.draftBlob,
+    spec_type:
+      !opts.draftBlob && initConfig.distributedStrategy === 'speculative_draft'
+        ? ('ngram-simple' as const)
+        : undefined,
+    jinja: true,
+  };
+
+  const profiles: LlamaLoadAttemptProfile[] = [
+    {
+      label: 'configured',
+      stageAr: 'تحميل الطبقات المطلوبة عبر File.slice / SAF...',
+      params: primaryParams,
+      webGpuAttempted: requestedGpuLayers !== 0,
+    },
+  ];
+
+  // Safe CPU / standard F16 KV compatibility profile if WebGPU, q8_0/q4_0 KV, flash_attn, or MoE flags fail
+  const needsSafeCpuFallback =
+    requestedGpuLayers !== 0 ||
+    initConfig.kvCacheType !== 'f16' ||
+    initConfig.flashAttn ||
+    useMoeDisk ||
+    Boolean(primaryParams.spec_type);
+
+  if (needsSafeCpuFallback) {
+    profiles.push({
+      label: 'safe_cpu_compat',
+      stageAr: 'إعادة المحاولة بوضع التوافق الآمن على المعالج (CPU)...',
+      params: {
+        n_ctx: baseCtx,
+        n_threads: opts.threads,
+        n_batch: Math.min(baseBatch, 256),
+        n_parallel: 1,
+        n_gpu_layers: 0,
+        cache_type_k: 'f16',
+        cache_type_v: 'f16',
+        flash_attn: false,
+        jinja: true,
+      },
+      webGpuAttempted: false,
+    });
+  }
+
+  // Low-RAM phone rescue profile if context buffer / worker thread pool exceeds device memory
+  if (baseCtx > 1024 || opts.threads > 2) {
+    profiles.push({
+      label: 'low_ram_rescue',
+      stageAr: 'تقليل حجم السياق لتوفير الذاكرة على الهاتف (n_ctx: 1024)...',
+      params: {
+        n_ctx: 1024,
+        n_threads: Math.min(opts.threads, 2),
+        n_batch: 128,
+        n_parallel: 1,
+        n_gpu_layers: 0,
+        cache_type_k: 'f16',
+        cache_type_v: 'f16',
+        flash_attn: false,
+        jinja: true,
+      },
+      webGpuAttempted: false,
+    });
+  }
+
+  return profiles;
+}
 
 export interface LocalRuntimeState {
   status: 'idle' | 'downloading' | 'loading' | 'ready' | 'generating' | 'error';
@@ -38,6 +156,7 @@ class LocalLlamaRuntimeService {
   private localBlobsByModelId = new Map<string, Blob[]>();
   private draftBlobsByModelId = new Map<string, Blob>();
   private parsedHeaderByModelId = new Map<string, GgufParsedHeader>();
+  private nativeLogs: string[] = [];
   private activeDownloadAbort: AbortController | null = null;
   private listeners = new Set<(state: LocalRuntimeState) => void>();
 
@@ -74,6 +193,37 @@ class LocalLlamaRuntimeService {
     }
   }
 
+  private pushNativeLog(level: string, args: unknown[]) {
+    const line = args
+      .map((a) => {
+        if (typeof a === 'string') return a;
+        if (a instanceof Error) return a.message;
+        try {
+          return JSON.stringify(a);
+        } catch {
+          return String(a);
+        }
+      })
+      .join(' ')
+      .trim();
+    if (!line) return;
+    this.nativeLogs.push(`[${level}] ${line}`);
+    if (this.nativeLogs.length > 60) {
+      this.nativeLogs.shift();
+    }
+  }
+
+  private getRecentNativeFailureHint(): string | null {
+    const interesting = [...this.nativeLogs]
+      .reverse()
+      .find((line) =>
+        /error|failed|out of memory|cannot allocate|unknown model architecture|invalid|saf_|oom|abort|exit\(/i.test(
+          line
+        )
+      );
+    return interesting ?? this.nativeLogs[this.nativeLogs.length - 1] ?? null;
+  }
+
   private ensureCacheManager(): CacheManager {
     if (!this.cacheManager) {
       this.cacheManager = new CacheManager([smartModelStorageBackend]);
@@ -84,9 +234,15 @@ class LocalLlamaRuntimeService {
   private ensureInstance(): Wllama {
     if (!this.wllama) {
       const cacheManager = this.ensureCacheManager();
+      const silentCapturingLogger = {
+        debug: (...args: unknown[]) => this.pushNativeLog('debug', args),
+        log: (...args: unknown[]) => this.pushNativeLog('log', args),
+        warn: (...args: unknown[]) => this.pushNativeLog('warn', args),
+        error: (...args: unknown[]) => this.pushNativeLog('error', args),
+      };
       this.wllama = new Wllama(WLLAMA_ASSETS, {
-        suppressNativeLog: true,
-        logger: LoggerWithoutDebug,
+        suppressNativeLog: false,
+        logger: silentCapturingLogger,
         parallelDownloads: 2,
         allowOffline: true,
         cacheManager,
@@ -95,6 +251,17 @@ class LocalLlamaRuntimeService {
       this.wllama.setCompat({ wasm: '/wllama/wllama-compat.wasm' });
     }
     return this.wllama;
+  }
+
+  private async forceResetWllamaInstance(): Promise<void> {
+    if (this.wllama) {
+      try {
+        await this.wllama.exit();
+      } catch {
+        // Ignore cleanup errors on half-initialized/crashed worker
+      }
+      this.wllama = null;
+    }
   }
 
   registerLocalBlobs(modelId: string, blobs: Blob[], header?: GgufParsedHeader) {
@@ -123,6 +290,7 @@ class LocalLlamaRuntimeService {
     if (inMemory && inMemory.length > 0) return inMemory;
 
     if (model.safUri) {
+      if (model.sizeBytes <= 0) return undefined;
       const safBlob = createSafBackedGgufBlob(model.safUri, model.fileName, model.sizeBytes);
       this.localBlobsByModelId.set(model.id, [safBlob]);
       return [safBlob];
@@ -146,7 +314,7 @@ class LocalLlamaRuntimeService {
 
   async hasPersistedLocalBlobs(model: LocalModelEntry): Promise<boolean> {
     if (this.localBlobsByModelId.has(model.id)) return true;
-    if (model.safUri) return true;
+    if (model.safUri && model.sizeBytes > 0) return true;
     const size = await smartModelStorageBackend.getSize(`local-gguf::${model.id}::0`).catch(() => -1);
     return size > 0;
   }
@@ -166,6 +334,9 @@ class LocalLlamaRuntimeService {
   async inspectLocalFiles(files: Blob[]): Promise<GgufParsedHeader> {
     if (files.length === 0) {
       throw new Error('لم يتم اختيار ملف GGUF.');
+    }
+    if (files.some((f) => f.size <= 0)) {
+      throw new Error('ملف GGUF المختار فارغ (0 بايت) أو تعذر قراءة حجمه من الهاتف.');
     }
     const header = await inspectGgufBlobHeader(files[0]);
     if (!header.validMagic) {
@@ -361,14 +532,12 @@ class LocalLlamaRuntimeService {
   }
 
   async loadModel(model: LocalModelEntry, initConfig: LlamaInitConfig): Promise<void> {
-    const wllama = this.ensureInstance();
-    if (wllama.isModelLoaded()) {
-      await wllama.exit();
-    }
+    await this.forceResetWllamaInstance();
+    this.nativeLogs = [];
 
     this.setState({
       status: 'loading',
-      loadedModel: model,
+      loadedModel: null,
       progressPercent: 5,
       progressStage: `تهيئة محرك llama.cpp (${model.name})`,
       error: null,
@@ -379,68 +548,135 @@ class LocalLlamaRuntimeService {
         ? initConfig.nThreads
         : Math.max(1, Math.min(8, Math.floor((typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4) / 2)));
 
-    const gpuLayers =
-      initConfig.hardwareBackend === 'cpu'
-        ? 0
-        : initConfig.hardwareBackend === 'webgpu'
-          ? 999
-          : initConfig.nGpuLayers;
-
     const draftBlob = this.draftBlobsByModelId.get(model.id);
-    const loadParams = {
-      n_ctx: initConfig.nCtx || 2048,
-      n_threads: threads,
-      n_batch: initConfig.nBatch || 512,
-      n_gpu_layers: gpuLayers,
-      cache_type_k: initConfig.kvCacheType,
-      cache_type_v: initConfig.kvCacheType,
-      flash_attn: initConfig.flashAttn,
-      moe_disk: initConfig.moeDiskStreaming || undefined,
-      moe_cache_mib: initConfig.moeDiskStreaming ? 256 : undefined,
-      spec_draft_model: draftBlob,
-      spec_type: !draftBlob && initConfig.distributedStrategy === 'speculative_draft' ? ('ngram-simple' as const) : undefined,
-      jinja: true,
-    };
+    const header = this.parsedHeaderByModelId.get(model.id);
+    const profiles = buildLlamaLoadProfiles(model, initConfig, {
+      threads,
+      header,
+      draftBlob,
+    });
+
+    let activeWebGpuUsed = false;
 
     try {
-      let localBlobs = await this.restoreLocalBlobs(model);
+      const localBlobs = await this.restoreLocalBlobs(model);
 
       if (localBlobs && localBlobs.length > 0) {
-        this.setState({
-          progressPercent: 35,
-          progressStage: 'تحميل الطبقات المطلوبة عبر File.slice / SAF...',
-        });
-        await wllama.loadModel(localBlobs, loadParams);
+        if (localBlobs.some((b) => b.size <= 0)) {
+          throw new Error(
+            `حجم ملف (${model.fileName}) يساوي 0 بايت أو انتهت صلاحية قراءته. يرجى إعادة اختياره.`
+          );
+        }
+
+        const hasSafBlob = localBlobs.some((b) => b instanceof SafBackedGgufBlob);
+        if (
+          hasSafBlob &&
+          typeof navigator !== 'undefined' &&
+          /Firefox/i.test(navigator.userAgent) &&
+          typeof WebAssembly !== 'undefined' &&
+          !('Suspending' in WebAssembly)
+        ) {
+          throw new Error(
+            'متصفح Firefox بدون دعم JSPI لا يدعم قراءة GGUF غير المتزامنة عبر SAF. يرجى استخدام Chrome أو WebView أندرويد.'
+          );
+        }
+        if (
+          hasSafBlob &&
+          localBlobs.length === 1 &&
+          localBlobs[0].size >= WASM_SINGLE_SHARD_LIMIT_BYTES
+        ) {
+          throw new Error(
+            `حجم ملف (${model.fileName}) يتجاوز حد 4 جيجابايت للقرص الواحد عبر Android SAF WASM. استخدم نسخة مقسمة (split GGUF <= 3.5 GB لكل جزء) أو نسخة أصغر (Q4_K_M / 0.5B–3B).`
+          );
+        }
+
+        let lastAttemptErr: unknown = null;
+        let loadedOk = false;
+
+        for (let i = 0; i < profiles.length; i++) {
+          const profile = profiles[i];
+          const pct = i === 0 ? 35 : i === 1 ? 58 : 78;
+          this.setState({
+            status: 'loading',
+            progressPercent: pct,
+            progressStage: profile.stageAr,
+          });
+
+          const wllama = this.ensureInstance();
+          try {
+            await wllama.loadModel(localBlobs, profile.params);
+            activeWebGpuUsed = profile.webGpuAttempted && this.isWebGpuSupported();
+            loadedOk = true;
+            break;
+          } catch (attemptErr) {
+            lastAttemptErr = attemptErr;
+            await this.forceResetWllamaInstance();
+            const rawMsg = attemptErr instanceof Error ? attemptErr.message : String(attemptErr);
+            if (/SAF_PERMISSION_REVOKED|non-empty Blob|bigger than 4GB|already initialized/i.test(rawMsg)) {
+              break;
+            }
+          }
+        }
+
+        if (!loadedOk) {
+          throw lastAttemptErr instanceof Error
+            ? lastAttemptErr
+            : new Error(String(lastAttemptErr || 'Failed to load model'));
+        }
       } else if (model.downloadUrl) {
-        // Ensure model is cached cleanly (with automatic proxy fallback if direct CDN/HF fetch fails)
-        const existingCached = await wllama.modelManager.getModels();
+        const wllamaForCache = this.ensureInstance();
+        const existingCached = await wllamaForCache.modelManager.getModels();
         const isAlreadyCached = existingCached.some((m) => m.url === model.downloadUrl);
         if (!isAlreadyCached) {
           await this.downloadHuggingFaceModel(model);
         }
-        this.setState({
-          status: 'loading',
-          loadedModel: model,
-          progressPercent: 60,
-          progressStage: `تجهيز طبقات ${model.name}...`,
-        });
-        await wllama.loadModelFromUrl(model.downloadUrl, {
-          ...loadParams,
-          useCache: true,
-          progressCallback: ({ loaded, total }) => {
-            const pct = total > 0 ? Math.min(98, Math.round((loaded / total) * 100)) : 75;
-            this.setState({
-              progressPercent: pct,
-              progressStage: `${(loaded / (1024 * 1024)).toFixed(1)} MB / ${(total / (1024 * 1024)).toFixed(1)} MB`,
+
+        let lastAttemptErr: unknown = null;
+        let loadedOk = false;
+
+        for (let i = 0; i < profiles.length; i++) {
+          const profile = profiles[i];
+          const basePct = i === 0 ? 45 : i === 1 ? 65 : 82;
+          this.setState({
+            status: 'loading',
+            progressPercent: basePct,
+            progressStage: profile.stageAr,
+          });
+
+          const wllama = this.ensureInstance();
+          try {
+            await wllama.loadModelFromUrl(model.downloadUrl, {
+              ...profile.params,
+              useCache: true,
+              progressCallback: ({ loaded, total }) => {
+                const pct = total > 0 ? Math.min(98, Math.round((loaded / total) * 100)) : basePct;
+                this.setState({
+                  progressPercent: pct,
+                  progressStage: `${(loaded / (1024 * 1024)).toFixed(1)} MB / ${(total / (1024 * 1024)).toFixed(1)} MB`,
+                });
+              },
             });
-          },
-        });
+            activeWebGpuUsed = profile.webGpuAttempted && this.isWebGpuSupported();
+            loadedOk = true;
+            break;
+          } catch (attemptErr) {
+            lastAttemptErr = attemptErr;
+            await this.forceResetWllamaInstance();
+          }
+        }
+
+        if (!loadedOk) {
+          throw lastAttemptErr instanceof Error
+            ? lastAttemptErr
+            : new Error(String(lastAttemptErr || 'Failed to load model'));
+        }
       } else {
         throw new Error(
           `يرجى إعادة تحديد ملف (${model.fileName}) من هاتفك لربطه بمحرك llama.cpp.`
         );
       }
 
+      const wllama = this.ensureInstance();
       const ctxInfo = wllama.getLoadedContextInfo();
       const meta = wllama.getModelMetadata();
       const enrichedModel: LocalModelEntry = {
@@ -459,27 +695,32 @@ class LocalLlamaRuntimeService {
         error: null,
         isMultithread: wllama.isMultithread(),
         threadsUsed: wllama.getNumThreads(),
-        webGpuUsed: gpuLayers !== 0 && this.isWebGpuSupported(),
+        webGpuUsed: activeWebGpuUsed,
         nCtxLoaded: ctxInfo.n_ctx,
         nLayerLoaded: ctxInfo.n_layer || meta.hparams.nLayer || 0,
       });
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      await this.forceResetWllamaInstance();
+      const baseMsg = err instanceof Error ? err.message : String(err);
+      const nativeHint = this.getRecentNativeFailureHint();
+      const diagnosticMessage =
+        nativeHint && !baseMsg.includes(nativeHint) && /failed to load model|wasm|abort|inference_error/i.test(baseMsg)
+          ? `${baseMsg} (${nativeHint})`
+          : baseMsg;
+
       this.setState({
         status: 'error',
         loadedModel: null,
         progressPercent: null,
         progressStage: null,
-        error: message,
+        error: diagnosticMessage,
       });
-      throw err;
+      throw new Error(diagnosticMessage);
     }
   }
 
   async unloadModel(): Promise<void> {
-    if (this.wllama?.isModelLoaded()) {
-      await this.wllama.exit();
-    }
+    await this.forceResetWllamaInstance();
     this.setState({
       status: 'idle',
       loadedModel: null,

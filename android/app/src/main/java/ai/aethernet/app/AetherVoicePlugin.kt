@@ -18,6 +18,7 @@ import com.getcapacitor.annotation.CapacitorPlugin
 import com.getcapacitor.annotation.Permission
 import com.getcapacitor.annotation.PermissionCallback
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 @CapacitorPlugin(
     name = "AetherVoice",
@@ -30,6 +31,8 @@ class AetherVoicePlugin : Plugin() {
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var recognizer: SpeechRecognizer? = null
+    private var activeSpeakCall: PluginCall? = null
+    private var activeListenCall: PluginCall? = null
 
     override fun load() {
         super.load()
@@ -39,6 +42,18 @@ class AetherVoicePlugin : Plugin() {
     }
 
     override fun handleOnDestroy() {
+        activeSpeakCall?.let {
+            val res = JSObject()
+            res.put("spoken", false)
+            it.resolve(res)
+        }
+        activeSpeakCall = null
+        activeListenCall?.let {
+            val res = JSObject()
+            res.put("text", "")
+            it.resolve(res)
+        }
+        activeListenCall = null
         tts?.stop()
         tts?.shutdown()
         recognizer?.destroy()
@@ -50,6 +65,13 @@ class AetherVoicePlugin : Plugin() {
         val text = call.getString("text")?.trim() ?: ""
         val langTag = call.getString("language") ?: "ar-SA"
         val rate = call.getFloat("rate", 1.0f) ?: 1.0f
+
+        activeSpeakCall?.let { prev ->
+            val prevRes = JSObject()
+            prevRes.put("spoken", false)
+            prev.resolve(prevRes)
+        }
+        activeSpeakCall = null
 
         if (text.isEmpty() || !ttsReady || tts == null) {
             val res = JSObject()
@@ -63,31 +85,44 @@ class AetherVoicePlugin : Plugin() {
         tts?.setSpeechRate(rate.coerceIn(0.5f, 2.0f))
 
         val utteranceId = "aether_tts_${System.currentTimeMillis()}"
+        val settled = AtomicBoolean(false)
+        activeSpeakCall = call
+
+        fun finishSpeak(spoken: Boolean) {
+            if (settled.compareAndSet(false, true)) {
+                if (activeSpeakCall === call) activeSpeakCall = null
+                val res = JSObject()
+                res.put("spoken", spoken)
+                call.resolve(res)
+            }
+        }
+
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(id: String?) {}
             override fun onDone(id: String?) {
-                if (id == utteranceId) {
-                    val res = JSObject()
-                    res.put("spoken", true)
-                    call.resolve(res)
-                }
+                if (id == utteranceId) finishSpeak(true)
             }
             @Deprecated("Deprecated in Java")
             override fun onError(id: String?) {
-                if (id == utteranceId) {
-                    val res = JSObject()
-                    res.put("spoken", false)
-                    call.resolve(res)
-                }
+                if (id == utteranceId) finishSpeak(false)
             }
         })
 
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        val status = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId) ?: TextToSpeech.ERROR
+        if (status == TextToSpeech.ERROR) {
+            finishSpeak(false)
+        }
     }
 
     @PluginMethod
     fun stopSpeaking(call: PluginCall) {
         tts?.stop()
+        activeSpeakCall?.let { prev ->
+            val prevRes = JSObject()
+            prevRes.put("spoken", false)
+            prev.resolve(prevRes)
+        }
+        activeSpeakCall = null
         val res = JSObject()
         res.put("stopped", true)
         call.resolve(res)
@@ -116,10 +151,31 @@ class AetherVoicePlugin : Plugin() {
     private fun startListeningInternal(call: PluginCall) {
         val langTag = call.getString("language") ?: "ar-SA"
         activity.runOnUiThread {
+            activeListenCall?.let { prev ->
+                val prevRes = JSObject()
+                prevRes.put("text", "")
+                prev.resolve(prevRes)
+            }
+            activeListenCall = null
+
             if (!SpeechRecognizer.isRecognitionAvailable(context)) {
                 call.reject("Speech recognition service unavailable on this device")
                 return@runOnUiThread
             }
+
+            val settled = AtomicBoolean(false)
+            activeListenCall = call
+
+            fun finishListen(text: String, errorCode: Int? = null) {
+                if (settled.compareAndSet(false, true)) {
+                    if (activeListenCall === call) activeListenCall = null
+                    val res = JSObject()
+                    res.put("text", text)
+                    if (errorCode != null) res.put("errorCode", errorCode)
+                    call.resolve(res)
+                }
+            }
+
             recognizer?.destroy()
             recognizer = SpeechRecognizer.createSpeechRecognizer(context)
             recognizer?.setRecognitionListener(object : RecognitionListener {
@@ -132,18 +188,12 @@ class AetherVoicePlugin : Plugin() {
                 override fun onEvent(eventType: Int, params: Bundle?) {}
 
                 override fun onError(error: Int) {
-                    val res = JSObject()
-                    res.put("text", "")
-                    res.put("errorCode", error)
-                    call.resolve(res)
+                    finishListen("", error)
                 }
 
                 override fun onResults(results: Bundle?) {
                     val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val text = list?.firstOrNull() ?: ""
-                    val res = JSObject()
-                    res.put("text", text)
-                    call.resolve(res)
+                    finishListen(list?.firstOrNull() ?: "")
                 }
             })
 
@@ -152,7 +202,14 @@ class AetherVoicePlugin : Plugin() {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, langTag)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             }
-            recognizer?.startListening(intent)
+            try {
+                recognizer?.startListening(intent)
+            } catch (e: Exception) {
+                if (settled.compareAndSet(false, true)) {
+                    if (activeListenCall === call) activeListenCall = null
+                    call.reject(e.message ?: "Failed to start speech recognizer")
+                }
+            }
         }
     }
 }

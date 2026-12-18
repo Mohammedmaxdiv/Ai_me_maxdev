@@ -65,11 +65,20 @@ async function readSafRange(uri: string, start: number, end: number): Promise<Ar
   let cursor = 0;
   while (cursor < length) {
     const chunkLen = Math.min(SAF_SLICE_MAX_BYTES, length - cursor);
-    const res = await plugin.readSafFileSlice({
-      uri,
-      offset: start + cursor,
-      length: chunkLen,
-    });
+    let res: { base64: string; bytesRead: number };
+    try {
+      res = await plugin.readSafFileSlice({
+        uri,
+        offset: start + cursor,
+        length: chunkLen,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('SAF_PERMISSION_REVOKED') || msg.toLowerCase().includes('permission')) {
+        throw new Error('SAF_PERMISSION_REVOKED: انتهت صلاحية الوصول للملف عبر SAF. يرجى إعادة اختيار ملف .gguf من هاتفك.');
+      }
+      throw new Error(`SAF_READ_FAILED: ${msg}`);
+    }
     const decoded = res.base64 ? base64ToUint8Array(res.base64) : new Uint8Array(0);
     if (decoded.byteLength === 0) break;
     const copyLen = Math.min(decoded.byteLength, length - cursor);
@@ -197,6 +206,11 @@ export async function pickGgufFilesWithSafOrWeb(): Promise<PickedGgufResult> {
     }
     const fileName = res.name || 'local-model.gguf';
     const sizeBytes = Number(res.sizeBytes || 0);
+    if (sizeBytes <= 0) {
+      throw new Error(
+        `لم يتمكن نظام الملفات في الهاتف من قراءة حجم (${fileName}). جرّب نقله إلى مجلد Downloads ثم إعادة اختياره.`
+      );
+    }
     const safBlob = new SafBackedGgufBlob(res.uri, fileName, sizeBytes);
     return {
       blobs: [safBlob],

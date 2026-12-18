@@ -101,6 +101,45 @@ export function createServerApp() {
     }
   };
 
+  const isAllowedHuggingFaceRedirectUrl = (rawUrl: string): URL | null => {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'https:') return null;
+      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      if (
+        !host ||
+        host === 'localhost' ||
+        host.endsWith('.local') ||
+        host.endsWith('.internal') ||
+        host === '0.0.0.0' ||
+        host === '::1' ||
+        host.startsWith('fe80:') ||
+        host.startsWith('fc') ||
+        host.startsWith('fd')
+      ) {
+        return null;
+      }
+      const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+      if (ipv4) {
+        const [, a, b] = ipv4.map(Number);
+        if (
+          a === 10 ||
+          a === 127 ||
+          a === 0 ||
+          (a === 169 && b === 254) ||
+          (a === 172 && b >= 16 && b <= 31) ||
+          (a === 192 && b === 168) ||
+          (a === 100 && b >= 64 && b <= 127)
+        ) {
+          return null;
+        }
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  };
+
   app.get('/api/hf/search', async (req: Request, res: Response) => {
     try {
       const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
@@ -184,9 +223,9 @@ export function createServerApp() {
         signal: abortController.signal,
       });
 
-      const finalParsed = isAllowedHuggingFaceUrl(upstream.url || targetUrl.toString());
+      const finalParsed = isAllowedHuggingFaceRedirectUrl(upstream.url || targetUrl.toString());
       if (!finalParsed) {
-        res.status(403).json({ error: 'Redirect target outside allowlisted Hugging Face hosts.' });
+        res.status(403).json({ error: 'Redirect target blocked due to unsafe host or non-HTTPS scheme.' });
         return;
       }
 

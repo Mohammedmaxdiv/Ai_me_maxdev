@@ -37,6 +37,7 @@ export function FileOutputCard({ artifacts }: FileOutputCardProps) {
   const lang = settings.language;
 
   const [downloadedIds, setDownloadedIds] = useState<Record<string, boolean>>({});
+  const [downloadedSavedIds, setSavedLocalFileIds] = useState<Record<string, string>>({});
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [availabilityMap, setAvailabilityMap] = useState<Record<string, boolean>>({});
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -53,7 +54,8 @@ export function FileOutputCard({ artifacts }: FileOutputCardProps) {
     void (async () => {
       const updates: Record<string, boolean> = {};
       for (const art of artifacts) {
-        const saved = art.fileId ? files.find((f) => f.id === art.fileId) : undefined;
+        const resolvedId = art.fileId || downloadedSavedIds[art.id];
+        const saved = resolvedId ? files.find((f) => f.id === resolvedId) : undefined;
         const check = await fileOutputManager.verifyArtifactAvailable(art, saved);
         updates[art.id] = check.available;
       }
@@ -62,15 +64,20 @@ export function FileOutputCard({ artifacts }: FileOutputCardProps) {
     return () => {
       active = false;
     };
-  }, [artifacts, files]);
+  }, [artifacts, files, downloadedSavedIds]);
 
   if (!artifacts || artifacts.length === 0) return null;
+
+  const findSavedFile = (artifact: GeneratedArtifact) => {
+    const resolvedId = artifact.fileId || downloadedSavedIds[artifact.id];
+    return resolvedId ? files.find((f) => f.id === resolvedId) : undefined;
+  };
 
   const handleDownload = async (artifact: GeneratedArtifact) => {
     setErrorMsg(null);
     setDownloadingId(artifact.id);
     try {
-      const saved = artifact.fileId ? files.find((f) => f.id === artifact.fileId) : undefined;
+      const saved = findSavedFile(artifact);
       await fileOutputManager.downloadVerified(artifact, saved);
       setDownloadedIds((prev) => ({ ...prev, [artifact.id]: true }));
     } catch (err) {
@@ -82,14 +89,17 @@ export function FileOutputCard({ artifacts }: FileOutputCardProps) {
 
   const handleSaveToLibrary = async (artifact: GeneratedArtifact) => {
     setErrorMsg(null);
-    if (artifact.fileId && files.some((f) => f.id === artifact.fileId)) return;
+    if (findSavedFile(artifact)) return;
     if (!artifact.downloadUrl) return;
     try {
       const res = await fetch(artifact.downloadUrl);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const blob = await res.blob();
       const fileObj = new File([blob], artifact.name, { type: artifact.mimeType || blob.type });
-      await importFiles([fileObj]);
+      const imported = await importFiles([fileObj]);
+      if (imported[0]) {
+        setSavedLocalFileIds((prev) => ({ ...prev, [artifact.id]: imported[0].id }));
+      }
     } catch (err) {
       setErrorMsg(formatUserErrorMessage(err, lang));
     }
@@ -98,7 +108,7 @@ export function FileOutputCard({ artifacts }: FileOutputCardProps) {
   const handlePreview = async (artifact: GeneratedArtifact) => {
     setErrorMsg(null);
     try {
-      const saved = artifact.fileId ? files.find((f) => f.id === artifact.fileId) : undefined;
+      const saved = findSavedFile(artifact);
       const loaded = await fileOutputManager.loadPreviewContent(artifact, saved);
       setPreviewData({ name: artifact.name, ...loaded });
     } catch (err) {
@@ -110,7 +120,7 @@ export function FileOutputCard({ artifacts }: FileOutputCardProps) {
     <div className="mt-3 space-y-2.5">
       {artifacts.map((art) => {
         const isDone = downloadedIds[art.id];
-        const saved = art.fileId ? files.find((f) => f.id === art.fileId) : undefined;
+        const saved = findSavedFile(art);
         const isAvailable = availabilityMap[art.id] !== false;
         const ext = getExtension(art.name, art.format);
         const createdTime = new Date(art.createdAt || Date.now()).toLocaleTimeString(

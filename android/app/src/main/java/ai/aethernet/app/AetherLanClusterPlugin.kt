@@ -10,6 +10,7 @@ import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 @CapacitorPlugin(name = "AetherLanCluster")
 class AetherLanClusterPlugin : Plugin() {
@@ -24,6 +25,11 @@ class AetherLanClusterPlugin : Plugin() {
             nsdManager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
         }
         return nsdManager
+    }
+
+    override fun handleOnDestroy() {
+        ensureNsd()?.let { stopNsdInternal(it) }
+        super.handleOnDestroy()
     }
 
     @PluginMethod
@@ -44,21 +50,32 @@ class AetherLanClusterPlugin : Plugin() {
             this.port = port
         }
 
+        val settled = AtomicBoolean(false)
         registrationListener = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(nsdServiceInfo: NsdServiceInfo) {
-                val res = JSObject()
-                res.put("registeredName", nsdServiceInfo.serviceName)
-                res.put("port", port)
-                call.resolve(res)
+                if (settled.compareAndSet(false, true)) {
+                    val res = JSObject()
+                    res.put("registeredName", nsdServiceInfo.serviceName)
+                    res.put("port", port)
+                    call.resolve(res)
+                }
             }
             override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                call.reject("NSD registration failed ($errorCode)")
+                if (settled.compareAndSet(false, true)) {
+                    call.reject("NSD registration failed ($errorCode)")
+                }
             }
             override fun onServiceUnregistered(arg0: NsdServiceInfo) {}
             override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
         }
 
-        mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD, registrationListener)
+        try {
+            mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD, registrationListener)
+        } catch (e: Exception) {
+            if (settled.compareAndSet(false, true)) {
+                call.reject("NSD registerService failed: ${e.message}")
+            }
+        }
     }
 
     @PluginMethod
@@ -78,16 +95,18 @@ class AetherLanClusterPlugin : Plugin() {
             override fun onDiscoveryStarted(regType: String) {}
             override fun onServiceFound(service: NsdServiceInfo) {
                 if (!service.serviceType.contains("_aethernet")) return
-                mgr.resolveService(service, object : NsdManager.ResolveListener {
-                    override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
-                    override fun onServiceResolved(resolved: NsdServiceInfo) {
-                        val obj = JSObject()
-                        obj.put("name", resolved.serviceName)
-                        obj.put("host", resolved.host?.hostAddress ?: "")
-                        obj.put("port", resolved.port)
-                        discoveredServices[resolved.serviceName] = obj
-                    }
-                })
+                try {
+                    mgr.resolveService(service, object : NsdManager.ResolveListener {
+                        override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
+                        override fun onServiceResolved(resolved: NsdServiceInfo) {
+                            val obj = JSObject()
+                            obj.put("name", resolved.serviceName)
+                            obj.put("host", resolved.host?.hostAddress ?: "")
+                            obj.put("port", resolved.port)
+                            discoveredServices[resolved.serviceName] = obj
+                        }
+                    })
+                } catch (_: Exception) {}
             }
             override fun onServiceLost(service: NsdServiceInfo) {
                 discoveredServices.remove(service.serviceName)
@@ -97,7 +116,12 @@ class AetherLanClusterPlugin : Plugin() {
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
         }
 
-        mgr.discoverServices("_aethernet._tcp.", NsdManager.PROTOCOL_DNS_SD, discoveryListener)
+        try {
+            mgr.discoverServices("_aethernet._tcp.", NsdManager.PROTOCOL_DNS_SD, discoveryListener)
+        } catch (e: Exception) {
+            call.reject("NSD discoverServices failed: ${e.message}")
+            return
+        }
 
         val immediate = JSObject()
         val arr = JSArray()

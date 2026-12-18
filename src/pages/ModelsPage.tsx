@@ -55,6 +55,7 @@ export function ModelsPage() {
     loadLocalModel,
     unloadLocalModel,
     deleteLocalModel,
+    updateLlamaInit,
     setActivePage,
   } = useAppStore();
 
@@ -88,6 +89,8 @@ export function ModelsPage() {
   } | null>(null);
 
   const ggufInputRef = useRef<HTMLInputElement | null>(null);
+  const reattachTargetModelIdRef = useRef<string | null>(null);
+  const lastAttemptedModelRef = useRef<LocalModelEntry | null>(null);
   const approxDeviceRamGb =
     typeof navigator !== 'undefined' && 'deviceMemory' in navigator
       ? Number((navigator as Navigator & { deviceMemory?: number }).deviceMemory || 0) || null
@@ -105,13 +108,27 @@ export function ModelsPage() {
     blobs: Blob[],
     opts?: { safUri?: string; names?: string[] }
   ) => {
+    const reattachId = reattachTargetModelIdRef.current ?? undefined;
+    reattachTargetModelIdRef.current = null;
     if (blobs.length === 0) return;
     setActionError(null);
     setImportingLocal(true);
     try {
-      const entry = await importLocalGgufFiles(blobs, opts);
+      const entry = await importLocalGgufFiles(blobs, {
+        ...opts,
+        reattachForModelId: reattachId,
+      });
       if (entry) {
         setExpandedFamilies((prev) => ({ ...prev, [entry.family]: true, Local: true }));
+        if (reattachId) {
+          lastAttemptedModelRef.current = entry;
+          setBusyModelId(entry.id);
+          try {
+            await loadLocalModel(entry);
+          } finally {
+            setBusyModelId(null);
+          }
+        }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'تعذر قراءة ملف GGUF.';
@@ -126,8 +143,9 @@ export function ModelsPage() {
     }
   };
 
-  const triggerLocalGgufPick = async () => {
+  const triggerLocalGgufPick = async (reattachForModelId?: string) => {
     setActionError(null);
+    reattachTargetModelIdRef.current = reattachForModelId ?? null;
     if (isAndroidNativeGgufSafAvailable()) {
       try {
         const picked = await pickGgufFilesWithSafOrWeb();
@@ -136,8 +154,11 @@ export function ModelsPage() {
             safUri: picked.safUri,
             names: picked.names,
           });
+        } else {
+          reattachTargetModelIdRef.current = null;
         }
       } catch (err) {
+        reattachTargetModelIdRef.current = null;
         const msg = err instanceof Error ? err.message : 'تعذر فتح منتقي الملفات SAF.';
         setActionError(msg);
       }
@@ -146,6 +167,29 @@ export function ModelsPage() {
 
     // Trigger synchronous user-gesture input click on Web / Mobile Browser
     ggufInputRef.current?.click();
+  };
+
+  const handleSafeCpuRetry = async () => {
+    const target = lastAttemptedModelRef.current;
+    setActionError(null);
+    await updateLlamaInit({
+      hardwareBackend: 'cpu',
+      kvCacheType: 'f16',
+      flashAttn: false,
+      moeDiskStreaming: false,
+      nCtx: 1024,
+      nBatch: 128,
+      nThreads: Math.min(2, Math.max(1, settings.llamaInit.nThreads)),
+    });
+    if (!target) return;
+    setBusyModelId(target.id);
+    try {
+      await loadLocalModel(target);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Load error');
+    } finally {
+      setBusyModelId(null);
+    }
   };
 
   const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
@@ -424,8 +468,18 @@ export function ModelsPage() {
         )}
 
         {(actionError || rtState.error) && (
-          <div className="rounded-2xl border border-rose-300 bg-rose-50 p-3.5 text-xs font-medium text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200">
-            {actionError || rtState.error}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-300 bg-rose-50 p-3.5 text-xs font-medium text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200">
+            <span className="min-w-0 flex-1">{actionError || rtState.error}</span>
+            {lastAttemptedModelRef.current && rtState.status !== 'loading' && (
+              <button
+                type="button"
+                onClick={() => void handleSafeCpuRetry()}
+                className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-xl bg-rose-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-800"
+              >
+                <Cpu className="h-3.5 w-3.5" />
+                <span>{lang === 'ar' ? 'إعادة المحاولة بوضع CPU الآمن' : 'Retry Safe CPU Mode'}</span>
+              </button>
+            )}
           </div>
         )}
 
@@ -491,8 +545,9 @@ export function ModelsPage() {
                         const isBusy = busyModelId === model.id || isDownloadingThis;
                         const hasLocalBlob = Boolean(
                           localLlamaRuntime.getLocalBlobs(model.id) ||
-                            model.safUri ||
-                            (model.sourceKind === 'local_file' && model.isDownloaded)
+                            (model.safUri && model.sizeBytes > 0) ||
+                            model.localFileRef === 'indexeddb' ||
+                            (model.sourceKind === 'huggingface' && model.isDownloaded)
                         );
 
                         return (
@@ -601,6 +656,7 @@ export function ModelsPage() {
                                     type="button"
                                     disabled={isBusy}
                                     onClick={async () => {
+                                      lastAttemptedModelRef.current = model;
                                       if (model.sourceKind === 'local_file') {
                                         const canRestore =
                                           await localLlamaRuntime.hasPersistedLocalBlobs(model);
@@ -612,7 +668,7 @@ export function ModelsPage() {
                                                 ? `أعد اختيار ${model.fileName} من جهازك`
                                                 : `Re-select ${model.fileName} from device`,
                                           });
-                                          await triggerLocalGgufPick();
+                                          await triggerLocalGgufPick(model.id);
                                           return;
                                         }
                                       }
@@ -629,7 +685,13 @@ export function ModelsPage() {
                                     className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-teal-700 px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-teal-800 disabled:opacity-50"
                                   >
                                     <Play className="h-3.5 w-3.5" />
-                                    <span>{t(lang, 'loadModelBtn')}</span>
+                                    <span>
+                                      {!hasLocalBlob && model.sourceKind === 'local_file'
+                                        ? lang === 'ar'
+                                          ? 'اختر الملف للتحميل'
+                                          : 'Re-select & Load'
+                                        : t(lang, 'loadModelBtn')}
+                                    </span>
                                   </button>
                                 </>
                               )}

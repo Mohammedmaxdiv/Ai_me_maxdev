@@ -312,6 +312,58 @@ export function formatUserErrorMessage(
       : 'Could not download the requested file or it exceeds the 50 MB size limit.';
   }
 
+  // 7b. Local llama.cpp / WASM / Android SAF / Voice Runtime Errors
+  if (
+    combinedLower.includes('out of memory') ||
+    combinedLower.includes('cannot allocate') ||
+    combinedLower.includes('std::bad_alloc') ||
+    combinedLower.includes('memory access out of bounds') ||
+    /\boom\b/.test(combinedLower)
+  ) {
+    return lang === 'ar'
+      ? 'نفدت ذاكرة RAM المتاحة لتشغيل النموذج المحلي. جرّب تقليل حجم السياق (n_ctx = 1024) أو اختيار نموذج أصغر (Q4_K_M / 0.5B–1.5B) أو التفعيل عبر وضع CPU الآمن.'
+      : 'Ran out of RAM while loading the local model. Try lowering context size (n_ctx = 1024), using a smaller GGUF (Q4_K_M), or retrying Safe CPU mode.';
+  }
+
+  if (combinedLower.includes('saf_permission_revoked') || combinedLower.includes('saf_read_failed')) {
+    return lang === 'ar'
+      ? 'انتهت صلاحية الوصول إلى ملف النموذج على الهاتف (Android SAF). اضغط على "اختر الملف للتحميل" لإعادة ربط ملف .gguf.'
+      : 'Access permission to the local GGUF file expired. Please re-select the .gguf file to re-link it.';
+  }
+
+  if (combinedLower.includes('bigger than 4gb') || combinedLower.includes('4 جيجابايت')) {
+    return lang === 'ar'
+      ? 'يتجاوز حجم الملف 4 جيجابايت للملف الواحد في محرك WASM. استخدم نموذجاً مقسماً (split GGUF) أو حجماً أصغر.'
+      : 'This single GGUF file exceeds the 4 GB WASM limit. Please use a split GGUF model or a smaller quantization.';
+  }
+
+  if (combinedLower.includes('already initialized')) {
+    return lang === 'ar'
+      ? 'محرك التشغيل المحلي كان قيد التهيئة. تم إعادة ضبطه؛ يرجى الضغط على تحميل مرة أخرى.'
+      : 'The local llama.cpp runtime was already initialized. It has been reset; please try loading again.';
+  }
+
+  if (
+    combinedLower.includes('failed to load model') ||
+    combinedLower.includes('unknown model architecture') ||
+    combinedLower.includes('invalid magic') ||
+    combinedLower.includes('not a gguf')
+  ) {
+    return lang === 'ar'
+      ? 'تعذر تحميل ملف GGUF عبر llama.cpp (تأكد من اكتمال الملف، توافق المعمارية، وكفاية الذاكرة؛ أو جرّب وضع CPU الآمن).'
+      : 'Failed to load this GGUF file with llama.cpp. Ensure the file is complete and compatible, or try Safe CPU mode.';
+  }
+
+  if (
+    combinedLower.includes('record_audio') ||
+    combinedLower.includes('speech recognition') ||
+    combinedLower.includes('microphone')
+  ) {
+    return lang === 'ar'
+      ? 'تعذر تشغيل التعرف الصوتي؛ تأكد من منح صلاحية الميكروفون للتطبيق وتوفر خدمة الصوت على الجهاز.'
+      : 'Voice recognition could not start. Please verify microphone permission and device speech services.';
+  }
+
   // 8. If already cleanly written in Arabic without raw JSON braces, return it
   if (
     lang === 'ar' &&

@@ -176,7 +176,20 @@ export function ChatPage({
         }
         break;
       case 'open_url':
-        if (action.url) window.open(action.url, '_blank', 'noopener,noreferrer');
+        if (action.url) {
+          try {
+            const parsed = new URL(action.url);
+            if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+              const link = document.createElement('a');
+              link.href = parsed.toString();
+              link.target = '_blank';
+              link.rel = 'noopener noreferrer';
+              document.body.appendChild(link);
+              link.click();
+              document.body.removeChild(link);
+            }
+          } catch {}
+        }
         break;
     }
   };
@@ -596,7 +609,7 @@ export function ChatPage({
               handleResizeTextarea();
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 void handleSubmit();
               }

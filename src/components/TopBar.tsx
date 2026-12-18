@@ -15,6 +15,9 @@ import { useAppStore } from '@/src/stores/useAppStore';
 import { getAllModels, getModelById } from '@/src/providers/orchestrator';
 import { localLlamaRuntime } from '@/src/inference/LocalLlamaRuntime';
 import { AetherLogoMark, ModelFamilyLogo, ProviderLogo } from '@/src/components/BrandLogos';
+import { notificationManager } from '@/src/notifications/NotificationManager';
+import { triggerDeviceDownload } from '@/src/services/fileCreator';
+import { formatUserErrorMessage } from '@/src/utils/errorTranslator';
 import { t } from '@/src/utils/i18n';
 
 interface TopBarProps {
@@ -38,6 +41,7 @@ export function TopBar({ onOpenVoiceHandsFree, onOpenGenerationSettings }: TopBa
     switchModelOrProvider,
     loadLocalModel,
     exportConversationsJson,
+    setStatusBanner,
   } = useAppStore();
 
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
@@ -105,12 +109,13 @@ export function TopBar({ onOpenVoiceHandsFree, onOpenGenerationSettings }: TopBa
     setMoreMenuOpen(false);
     const json = exportConversationsJson();
     const blob = new Blob([json], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `aethernet-chats-${Date.now()}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    void triggerDeviceDownload(blob, `aethernet-chats-${Date.now()}.json`).catch((err) => {
+      notificationManager.notify({
+        level: 'error',
+        title: lang === 'ar' ? 'تعذر حفظ ملف المحادثات' : 'Failed to export chats',
+        message: formatUserErrorMessage(err, lang),
+      });
+    });
   };
 
   return (
@@ -195,8 +200,14 @@ export function TopBar({ onOpenVoiceHandsFree, onOpenGenerationSettings }: TopBa
                             if (!activeLoaded) {
                               try {
                                 await loadLocalModel(lm);
-                              } catch {
-                                await switchModelOrProvider('local', lm.id);
+                              } catch (err) {
+                                const msg = formatUserErrorMessage(err, lang);
+                                setStatusBanner(msg);
+                                notificationManager.notify({
+                                  level: 'error',
+                                  title: lang === 'ar' ? `تعذر تحميل ${lm.name}` : `Failed to load ${lm.name}`,
+                                  message: msg,
+                                });
                               }
                             } else {
                               await switchModelOrProvider('local', lm.id);
