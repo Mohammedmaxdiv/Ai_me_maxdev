@@ -24,6 +24,10 @@ export interface LlamaLoadAttemptProfile {
   webGpuAttempted: boolean;
 }
 
+export interface LoadModelOptions {
+  forceSafeCpu?: boolean;
+}
+
 export function detectIsMoeModel(header?: GgufParsedHeader, model?: LocalModelEntry): boolean {
   const arch = (header?.architecture || model?.architecture || '').toLowerCase();
   if (arch.includes('moe') || arch.includes('mixtral') || arch.includes('deepseek2') || arch.includes('qwen2moe') || arch.includes('qwen3moe')) {
@@ -42,8 +46,30 @@ export function buildLlamaLoadProfiles(
     threads: number;
     header?: GgufParsedHeader;
     draftBlob?: Blob;
+    forceSafeCpu?: boolean;
   }
 ): LlamaLoadAttemptProfile[] {
+  if (opts.forceSafeCpu) {
+    return [
+      {
+        label: 'forced_minimal_cpu',
+        stageAr: 'تشغيل وضع CPU الآمن (سياق 512، F16، مسار واحد، بدون WebGPU أو Jinja)...',
+        params: {
+          n_ctx: 512,
+          n_threads: 1,
+          n_batch: 64,
+          n_parallel: 1,
+          n_gpu_layers: 0,
+          cache_type_k: 'f16',
+          cache_type_v: 'f16',
+          flash_attn: false,
+          jinja: false,
+        },
+        webGpuAttempted: false,
+      },
+    ];
+  }
+
   const isMoe = detectIsMoeModel(opts.header, model);
   const requestedGpuLayers =
     initConfig.hardwareBackend === 'cpu'
@@ -54,7 +80,11 @@ export function buildLlamaLoadProfiles(
 
   const baseCtx = Math.max(512, initConfig.nCtx || 2048);
   const baseBatch = Math.max(64, Math.min(512, initConfig.nBatch || 256));
-  const useMoeDisk = Boolean(initConfig.moeDiskStreaming && isMoe);
+  // llama.cpp rejects moe_disk when no GPU backend is active (n_gpu_layers === 0)
+  const useMoeDisk = Boolean(initConfig.moeDiskStreaming && isMoe && requestedGpuLayers !== 0);
+  // llama.cpp rejects quantized K/V cache (q8_0/q4_0) when flash_attn is disabled
+  const quantizedKv = initConfig.kvCacheType !== 'f16';
+  const effectiveFlashAttn = quantizedKv ? true : Boolean(initConfig.flashAttn);
 
   const primaryParams: LoadModelParams = {
     n_ctx: baseCtx,
@@ -64,7 +94,7 @@ export function buildLlamaLoadProfiles(
     n_gpu_layers: requestedGpuLayers,
     cache_type_k: initConfig.kvCacheType,
     cache_type_v: initConfig.kvCacheType,
-    flash_attn: initConfig.flashAttn,
+    flash_attn: effectiveFlashAttn,
     moe_disk: useMoeDisk || undefined,
     moe_cache_mib: useMoeDisk ? 256 : undefined,
     spec_draft_model: opts.draftBlob,
@@ -88,14 +118,14 @@ export function buildLlamaLoadProfiles(
   const needsSafeCpuFallback =
     requestedGpuLayers !== 0 ||
     initConfig.kvCacheType !== 'f16' ||
-    initConfig.flashAttn ||
+    effectiveFlashAttn ||
     useMoeDisk ||
     Boolean(primaryParams.spec_type);
 
   if (needsSafeCpuFallback) {
     profiles.push({
       label: 'safe_cpu_compat',
-      stageAr: 'إعادة المحاولة بوضع التوافق الآمن على المعالج (CPU)...',
+      stageAr: 'إعادة المحاولة بوضع التوافق الآمن على المعالج (CPU / F16)...',
       params: {
         n_ctx: baseCtx,
         n_threads: opts.threads,
@@ -111,7 +141,7 @@ export function buildLlamaLoadProfiles(
     });
   }
 
-  // Low-RAM phone rescue profile if context buffer / worker thread pool exceeds device memory
+  // Low-RAM phone rescue profile if context buffer / worker thread pool / jinja template fails
   if (baseCtx > 1024 || opts.threads > 2) {
     profiles.push({
       label: 'low_ram_rescue',
@@ -125,7 +155,7 @@ export function buildLlamaLoadProfiles(
         cache_type_k: 'f16',
         cache_type_v: 'f16',
         flash_attn: false,
-        jinja: true,
+        jinja: false,
       },
       webGpuAttempted: false,
     });
@@ -137,10 +167,14 @@ export function buildLlamaLoadProfiles(
 export interface LocalRuntimeState {
   status: 'idle' | 'downloading' | 'loading' | 'ready' | 'generating' | 'error';
   loadedModel: LocalModelEntry | null;
+  lastAttemptedModel: LocalModelEntry | null;
   downloadingModelId: string | null;
   progressPercent: number | null;
   progressStage: string | null;
   error: string | null;
+  lastNativeError: string | null;
+  lastAttemptLogs: string[];
+  lastAttemptProfile: string | null;
   isMultithread: boolean;
   threadsUsed: number;
   webGpuUsed: boolean;
@@ -157,16 +191,21 @@ class LocalLlamaRuntimeService {
   private draftBlobsByModelId = new Map<string, Blob>();
   private parsedHeaderByModelId = new Map<string, GgufParsedHeader>();
   private nativeLogs: string[] = [];
+  private isActivelyLoading = false;
   private activeDownloadAbort: AbortController | null = null;
   private listeners = new Set<(state: LocalRuntimeState) => void>();
 
   private state: LocalRuntimeState = {
     status: 'idle',
     loadedModel: null,
+    lastAttemptedModel: null,
     downloadingModelId: null,
     progressPercent: null,
     progressStage: null,
     error: null,
+    lastNativeError: null,
+    lastAttemptLogs: [],
+    lastAttemptProfile: null,
     isMultithread: false,
     threadsUsed: 1,
     webGpuUsed: false,
@@ -193,6 +232,35 @@ class LocalLlamaRuntimeService {
     }
   }
 
+  private updateProgressFromNativeLog(line: string) {
+    if (!this.isActivelyLoading) return;
+    const current = this.state.progressPercent ?? 0;
+    const bump = (pct: number, stage: string) => {
+      if (pct >= current) {
+        this.setState({ progressPercent: pct, progressStage: stage });
+      }
+    };
+    if (/Multithread enabled/i.test(line)) {
+      bump(18, 'تهيئة WebAssembly Worker...');
+    } else if (/Calling wllamaStart/i.test(line)) {
+      bump(26, 'بدء نواة llama.cpp...');
+    } else if (/Using async file read/i.test(line)) {
+      bump(38, 'تفعيل قراءة GGUF الجزئية (Async Slice)...');
+    } else if (/Loading model\.\.\./i.test(line)) {
+      bump(46, 'قراءة ترويسة النموذج...');
+    } else if (/llama_model_loader:\s*loaded meta data/i.test(line)) {
+      bump(56, 'تحليل المعمارية والطبقات...');
+    } else if (/load_tensors|model size\s*=/i.test(line)) {
+      bump(68, 'تحميل أوزان الطبقات المطلوبة...');
+    } else if (/llama_init_from_model|llama_context:/i.test(line)) {
+      bump(78, 'إنشاء سياق الاستدلال...');
+    } else if (/llama_kv_cache/i.test(line)) {
+      bump(86, 'تهيئة ذاكرة السياق KV Cache...');
+    } else if (/sched_reserve|reserve took/i.test(line)) {
+      bump(94, 'حجز ذاكرة الحساب...');
+    }
+  }
+
   private pushNativeLog(level: string, args: unknown[]) {
     const line = args
       .map((a) => {
@@ -207,21 +275,37 @@ class LocalLlamaRuntimeService {
       .join(' ')
       .trim();
     if (!line) return;
-    this.nativeLogs.push(`[${level}] ${line}`);
-    if (this.nativeLogs.length > 60) {
+    const formatted = `[${level}] ${line}`;
+    this.nativeLogs.push(formatted);
+    if (this.nativeLogs.length > 80) {
       this.nativeLogs.shift();
     }
+    if (level === 'error') {
+      console.error('[wllama]', line);
+    } else if (level === 'warn') {
+      console.warn('[wllama]', line);
+    }
+    this.updateProgressFromNativeLog(line);
   }
 
   private getRecentNativeFailureHint(): string | null {
-    const interesting = [...this.nativeLogs]
-      .reverse()
-      .find((line) =>
-        /error|failed|out of memory|cannot allocate|unknown model architecture|invalid|saf_|oom|abort|exit\(/i.test(
+    const clean = this.nativeLogs.filter((l) => !/\[object Object\]/i.test(l));
+    const rev = [...clean].reverse();
+    // Prefer specific root-cause errors over generic wrapper lines like "srv load_model: failed to load model"
+    const specificCause = rev.find(
+      (line) =>
+        /unknown model architecture|error loading model|key not found in model|requires flash_attn|requires a gpu|does not divide|out of memory|cannot allocate|std::bad_alloc|memory access out of bounds|saf_permission_revoked|saf_read_failed|failed to fetch wasm|does not contain the js code|version_mismatch|invalid magic|truncated|unexpected eof|tensor.*missing|not supported/i.test(
           line
-        )
-      );
-    return interesting ?? this.nativeLogs[this.nativeLogs.length - 1] ?? null;
+        ) && !/Profile ".*" failed:/i.test(line)
+    );
+    if (specificCause) return specificCause;
+
+    const generalError = rev.find(
+      (line) =>
+        /error|failed|oom|abort|exit\(/i.test(line) &&
+        !/Profile ".*" failed:/i.test(line)
+    );
+    return generalError ?? clean[clean.length - 1] ?? null;
   }
 
   private ensureCacheManager(): CacheManager {
@@ -234,7 +318,7 @@ class LocalLlamaRuntimeService {
   private ensureInstance(): Wllama {
     if (!this.wllama) {
       const cacheManager = this.ensureCacheManager();
-      const silentCapturingLogger = {
+      const capturingLogger = {
         debug: (...args: unknown[]) => this.pushNativeLog('debug', args),
         log: (...args: unknown[]) => this.pushNativeLog('log', args),
         warn: (...args: unknown[]) => this.pushNativeLog('warn', args),
@@ -242,7 +326,7 @@ class LocalLlamaRuntimeService {
       };
       this.wllama = new Wllama(WLLAMA_ASSETS, {
         suppressNativeLog: false,
-        logger: silentCapturingLogger,
+        logger: capturingLogger,
         parallelDownloads: 2,
         allowOffline: true,
         cacheManager,
@@ -531,16 +615,29 @@ class LocalLlamaRuntimeService {
     }
   }
 
-  async loadModel(model: LocalModelEntry, initConfig: LlamaInitConfig): Promise<void> {
+  async loadModel(
+    model: LocalModelEntry,
+    initConfig: LlamaInitConfig,
+    options?: LoadModelOptions
+  ): Promise<void> {
     await this.forceResetWllamaInstance();
     this.nativeLogs = [];
+    this.isActivelyLoading = true;
+
+    const forceSafeCpu = Boolean(options?.forceSafeCpu);
 
     this.setState({
       status: 'loading',
       loadedModel: null,
+      lastAttemptedModel: model,
       progressPercent: 5,
-      progressStage: `تهيئة محرك llama.cpp (${model.name})`,
+      progressStage: forceSafeCpu
+        ? `تهيئة وضع CPU الآمن (${model.name})`
+        : `تهيئة محرك llama.cpp (${model.name})`,
       error: null,
+      lastNativeError: null,
+      lastAttemptLogs: [],
+      lastAttemptProfile: null,
     });
 
     const threads =
@@ -554,9 +651,11 @@ class LocalLlamaRuntimeService {
       threads,
       header,
       draftBlob,
+      forceSafeCpu,
     });
 
     let activeWebGpuUsed = false;
+    let lastAttemptProfileLabel: string | null = null;
 
     try {
       const localBlobs = await this.restoreLocalBlobs(model);
@@ -595,11 +694,13 @@ class LocalLlamaRuntimeService {
 
         for (let i = 0; i < profiles.length; i++) {
           const profile = profiles[i];
-          const pct = i === 0 ? 35 : i === 1 ? 58 : 78;
+          lastAttemptProfileLabel = profile.label;
+          const pct = forceSafeCpu ? 12 : i === 0 ? 12 : i === 1 ? 10 : 8;
           this.setState({
             status: 'loading',
             progressPercent: pct,
             progressStage: profile.stageAr,
+            lastAttemptProfile: profile.label,
           });
 
           const wllama = this.ensureInstance();
@@ -610,9 +711,14 @@ class LocalLlamaRuntimeService {
             break;
           } catch (attemptErr) {
             lastAttemptErr = attemptErr;
+            const hint = this.getRecentNativeFailureHint();
+            this.pushNativeLog(
+              'warn',
+              [`Profile "${profile.label}" failed: ${attemptErr instanceof Error ? attemptErr.message : String(attemptErr)}${hint ? ` | ${hint}` : ''}`]
+            );
             await this.forceResetWllamaInstance();
             const rawMsg = attemptErr instanceof Error ? attemptErr.message : String(attemptErr);
-            if (/SAF_PERMISSION_REVOKED|non-empty Blob|bigger than 4GB|already initialized/i.test(rawMsg)) {
+            if (/SAF_PERMISSION_REVOKED|non-empty Blob|bigger than 4GB|already initialized|Failed to fetch wasm|does not contain the JS code|version_mismatch/i.test(rawMsg)) {
               break;
             }
           }
@@ -628,7 +734,9 @@ class LocalLlamaRuntimeService {
         const existingCached = await wllamaForCache.modelManager.getModels();
         const isAlreadyCached = existingCached.some((m) => m.url === model.downloadUrl);
         if (!isAlreadyCached) {
+          this.isActivelyLoading = false;
           await this.downloadHuggingFaceModel(model);
+          this.isActivelyLoading = true;
         }
 
         let lastAttemptErr: unknown = null;
@@ -636,11 +744,13 @@ class LocalLlamaRuntimeService {
 
         for (let i = 0; i < profiles.length; i++) {
           const profile = profiles[i];
-          const basePct = i === 0 ? 45 : i === 1 ? 65 : 82;
+          lastAttemptProfileLabel = profile.label;
+          const basePct = forceSafeCpu ? 15 : i === 0 ? 15 : i === 1 ? 12 : 10;
           this.setState({
             status: 'loading',
             progressPercent: basePct,
             progressStage: profile.stageAr,
+            lastAttemptProfile: profile.label,
           });
 
           const wllama = this.ensureInstance();
@@ -662,6 +772,10 @@ class LocalLlamaRuntimeService {
           } catch (attemptErr) {
             lastAttemptErr = attemptErr;
             await this.forceResetWllamaInstance();
+            const rawMsg = attemptErr instanceof Error ? attemptErr.message : String(attemptErr);
+            if (/Failed to fetch wasm|does not contain the JS code|version_mismatch/i.test(rawMsg)) {
+              break;
+            }
           }
         }
 
@@ -687,12 +801,16 @@ class LocalLlamaRuntimeService {
         lastLoadedAt: Date.now(),
       };
 
+      this.isActivelyLoading = false;
       this.setState({
         status: 'ready',
         loadedModel: enrichedModel,
+        lastAttemptedModel: enrichedModel,
         progressPercent: 100,
         progressStage: null,
         error: null,
+        lastNativeError: null,
+        lastAttemptProfile: lastAttemptProfileLabel,
         isMultithread: wllama.isMultithread(),
         threadsUsed: wllama.getNumThreads(),
         webGpuUsed: activeWebGpuUsed,
@@ -700,20 +818,25 @@ class LocalLlamaRuntimeService {
         nLayerLoaded: ctxInfo.n_layer || meta.hparams.nLayer || 0,
       });
     } catch (err) {
+      this.isActivelyLoading = false;
       await this.forceResetWllamaInstance();
       const baseMsg = err instanceof Error ? err.message : String(err);
       const nativeHint = this.getRecentNativeFailureHint();
       const diagnosticMessage =
-        nativeHint && !baseMsg.includes(nativeHint) && /failed to load model|wasm|abort|inference_error/i.test(baseMsg)
+        nativeHint && !baseMsg.includes(nativeHint)
           ? `${baseMsg} (${nativeHint})`
           : baseMsg;
 
       this.setState({
         status: 'error',
         loadedModel: null,
+        lastAttemptedModel: model,
         progressPercent: null,
         progressStage: null,
         error: diagnosticMessage,
+        lastNativeError: nativeHint ?? baseMsg,
+        lastAttemptLogs: this.nativeLogs.slice(-15),
+        lastAttemptProfile: lastAttemptProfileLabel,
       });
       throw new Error(diagnosticMessage);
     }

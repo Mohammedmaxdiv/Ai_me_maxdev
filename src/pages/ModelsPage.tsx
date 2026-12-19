@@ -80,6 +80,8 @@ export function ModelsPage() {
   const [hfError, setHfError] = useState<string | null>(null);
 
   const [busyModelId, setBusyModelId] = useState<string | null>(null);
+  const [retryingCpu, setRetryingCpu] = useState(false);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [importingLocal, setImportingLocal] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -170,25 +172,49 @@ export function ModelsPage() {
   };
 
   const handleSafeCpuRetry = async () => {
-    const target = lastAttemptedModelRef.current;
+    const target = lastAttemptedModelRef.current ?? rtState.lastAttemptedModel;
+    if (!target) {
+      setActionError(
+        lang === 'ar'
+          ? 'اختر ملف النموذج (.gguf) أولاً لتشغيله بوضع CPU الآمن.'
+          : 'Select a .gguf model first to run Safe CPU mode.'
+      );
+      return;
+    }
+    if (target.sourceKind === 'local_file') {
+      const canRestore = await localLlamaRuntime.hasPersistedLocalBlobs(target);
+      if (!canRestore) {
+        notificationManager.notify({
+          level: 'info',
+          title:
+            lang === 'ar'
+              ? `أعد اختيار ${target.fileName} لتشغيله بوضع CPU الآمن`
+              : `Re-select ${target.fileName} to retry in Safe CPU mode`,
+        });
+        await triggerLocalGgufPick(target.id);
+        return;
+      }
+    }
+    setRetryingCpu(true);
     setActionError(null);
-    await updateLlamaInit({
-      hardwareBackend: 'cpu',
-      kvCacheType: 'f16',
-      flashAttn: false,
-      moeDiskStreaming: false,
-      nCtx: 1024,
-      nBatch: 128,
-      nThreads: Math.min(2, Math.max(1, settings.llamaInit.nThreads)),
-    });
-    if (!target) return;
     setBusyModelId(target.id);
     try {
-      await loadLocalModel(target);
+      await updateLlamaInit({
+        hardwareBackend: 'cpu',
+        nGpuLayers: 0,
+        kvCacheType: 'f16',
+        flashAttn: false,
+        moeDiskStreaming: false,
+        nCtx: 512,
+        nBatch: 64,
+        nThreads: 1,
+      });
+      await loadLocalModel(target, { forceSafeCpu: true });
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Load error');
     } finally {
       setBusyModelId(null);
+      setRetryingCpu(false);
     }
   };
 
@@ -468,17 +494,60 @@ export function ModelsPage() {
         )}
 
         {(actionError || rtState.error) && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-300 bg-rose-50 p-3.5 text-xs font-medium text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200">
-            <span className="min-w-0 flex-1">{actionError || rtState.error}</span>
-            {lastAttemptedModelRef.current && rtState.status !== 'loading' && (
-              <button
-                type="button"
-                onClick={() => void handleSafeCpuRetry()}
-                className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-xl bg-rose-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-800"
-              >
-                <Cpu className="h-3.5 w-3.5" />
-                <span>{lang === 'ar' ? 'إعادة المحاولة بوضع CPU الآمن' : 'Retry Safe CPU Mode'}</span>
-              </button>
+          <div className="space-y-2.5 rounded-2xl border border-rose-300 bg-rose-50 p-3.5 text-xs font-medium text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <span className="min-w-0 flex-1 break-words">{actionError || rtState.error}</span>
+              {(lastAttemptedModelRef.current || rtState.lastAttemptedModel) && (
+                <button
+                  type="button"
+                  disabled={retryingCpu || rtState.status === 'loading'}
+                  onClick={() => void handleSafeCpuRetry()}
+                  className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-xl bg-rose-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-800 disabled:opacity-60"
+                >
+                  {retryingCpu || rtState.status === 'loading' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Cpu className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {retryingCpu
+                      ? lang === 'ar'
+                        ? 'جارٍ التشغيل بوضع CPU...'
+                        : 'Retrying CPU...'
+                      : lang === 'ar'
+                        ? 'إعادة المحاولة بوضع CPU الآمن (512)'
+                        : 'Retry Minimal CPU (512)'}
+                  </span>
+                </button>
+              )}
+            </div>
+            {(rtState.lastNativeError || rtState.lastAttemptLogs.length > 0) && (
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setShowDiagnostics((v) => !v)}
+                  className="text-[11px] font-semibold underline decoration-rose-400 underline-offset-2"
+                >
+                  {showDiagnostics
+                    ? lang === 'ar'
+                      ? 'إخفاء تفاصيل خطأ llama.cpp'
+                      : 'Hide llama.cpp diagnostics'
+                    : lang === 'ar'
+                      ? 'عرض تفاصيل خطأ llama.cpp'
+                      : 'Show llama.cpp diagnostics'}
+                </button>
+                {showDiagnostics && (
+                  <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap rounded-xl bg-slate-950/90 p-2.5 font-mono text-[10px] leading-relaxed text-rose-100" dir="ltr">
+                    {[
+                      rtState.lastAttemptProfile ? `profile: ${rtState.lastAttemptProfile}` : null,
+                      rtState.lastNativeError ? `cause: ${rtState.lastNativeError}` : null,
+                      ...rtState.lastAttemptLogs,
+                    ]
+                      .filter(Boolean)
+                      .join('\n')}
+                  </pre>
+                )}
+              </div>
             )}
           </div>
         )}

@@ -347,11 +347,22 @@ export function formatUserErrorMessage(
     combinedLower.includes('failed to load model') ||
     combinedLower.includes('unknown model architecture') ||
     combinedLower.includes('invalid magic') ||
-    combinedLower.includes('not a gguf')
+    combinedLower.includes('not a gguf') ||
+    combinedLower.includes('failed to fetch wasm') ||
+    combinedLower.includes('does not contain the js code') ||
+    combinedLower.includes('version_mismatch') ||
+    combinedLower.includes('does not match the expected version')
   ) {
-    return lang === 'ar'
-      ? 'تعذر تحميل ملف GGUF عبر llama.cpp (تأكد من اكتمال الملف، توافق المعمارية، وكفاية الذاكرة؛ أو جرّب وضع CPU الآمن).'
-      : 'Failed to load this GGUF file with llama.cpp. Ensure the file is complete and compatible, or try Safe CPU mode.';
+    const detailMatch = /\(([^()]{4,220})\)\s*$/.exec(info.message.trim());
+    const nativeDetail = detailMatch?.[1]?.trim();
+    if (lang === 'ar') {
+      const base =
+        'تعذر تحميل ملف GGUF عبر llama.cpp (تأكد من اكتمال الملف، توافق المعمارية، وكفاية الذاكرة؛ أو جرّب وضع CPU الآمن).';
+      return nativeDetail ? `${base} — السبب: ${nativeDetail}` : base;
+    }
+    const baseEn =
+      'Failed to load this GGUF file with llama.cpp. Ensure the file is complete and compatible, or try Safe CPU mode.';
+    return nativeDetail ? `${baseEn} — Cause: ${nativeDetail}` : baseEn;
   }
 
   if (

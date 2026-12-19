@@ -327,6 +327,38 @@ test('LocalLlamaRuntime load profiles enforce n_parallel=1, gate moe_disk to MoE
   const moeProfiles = buildLlamaLoadProfiles(moeModel, initConfig, { threads: 4 });
   assert.equal(moeProfiles[0].params.moe_disk, true);
   assert.equal(moeProfiles[0].params.moe_cache_mib, 256);
+
+  // llama.cpp rejects quantized KV cache without flash_attn
+  const q8NoFlashProfiles = buildLlamaLoadProfiles(
+    denseModel,
+    { ...initConfig, kvCacheType: 'q8_0', flashAttn: false },
+    { threads: 4 }
+  );
+  assert.equal(q8NoFlashProfiles[0].params.flash_attn, true);
+
+  // llama.cpp rejects moe_disk when CPU backend (n_gpu_layers === 0) is selected
+  const moeCpuProfiles = buildLlamaLoadProfiles(
+    moeModel,
+    { ...initConfig, hardwareBackend: 'cpu', moeDiskStreaming: true },
+    { threads: 4 }
+  );
+  assert.equal(moeCpuProfiles[0].params.moe_disk, undefined);
+
+  // Dedicated forceSafeCpu mode returns a single ultra-compatible CPU profile
+  const forcedCpu = buildLlamaLoadProfiles(moeModel, initConfig, {
+    threads: 8,
+    forceSafeCpu: true,
+  });
+  assert.equal(forcedCpu.length, 1);
+  assert.equal(forcedCpu[0].label, 'forced_minimal_cpu');
+  assert.equal(forcedCpu[0].params.n_ctx, 512);
+  assert.equal(forcedCpu[0].params.n_threads, 1);
+  assert.equal(forcedCpu[0].params.n_batch, 64);
+  assert.equal(forcedCpu[0].params.n_gpu_layers, 0);
+  assert.equal(forcedCpu[0].params.cache_type_k, 'f16');
+  assert.equal(forcedCpu[0].params.cache_type_v, 'f16');
+  assert.equal(forcedCpu[0].params.flash_attn, false);
+  assert.equal(forcedCpu[0].params.jinja, false);
 });
 
 test('SmartModelStorageBackend disables OPFS safely when Worker sync access handle is unavailable', async () => {

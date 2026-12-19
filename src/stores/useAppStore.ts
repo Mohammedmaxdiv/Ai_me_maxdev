@@ -49,8 +49,8 @@ export const DEFAULT_LLAMA_INIT: LlamaInitConfig = {
   nThreads: 4,
   nBatch: 256,
   nGpuLayers: 99,
-  kvCacheType: 'q8_0',
-  flashAttn: true,
+  kvCacheType: 'f16',
+  flashAttn: false,
   useMmap: true,
   useMlock: false,
   repackWeights: true,
@@ -180,7 +180,7 @@ interface AppState {
   addCatalogOrHfModel: (entry: LocalModelEntry) => Promise<void>;
   downloadHfModel: (model: LocalModelEntry) => Promise<void>;
   cancelDownloadHfModel: () => void;
-  loadLocalModel: (model: LocalModelEntry) => Promise<void>;
+  loadLocalModel: (model: LocalModelEntry, opts?: { forceSafeCpu?: boolean }) => Promise<void>;
   unloadLocalModel: () => Promise<void>;
   deleteLocalModel: (modelId: string) => Promise<void>;
   runLocalBenchmark: () => Promise<BenchmarkRunRecord>;
@@ -585,15 +585,22 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  async loadLocalModel(model) {
+  async loadLocalModel(model, opts) {
     const lang = get().settings.language;
     const task = taskManager.createTask({
       kind: 'model_process',
-      name: lang === 'ar' ? `تحميل نموذج llama.cpp: ${model.name}` : `Load llama.cpp: ${model.name}`,
+      name:
+        opts?.forceSafeCpu
+          ? lang === 'ar'
+            ? `تحميل CPU آمن: ${model.name}`
+            : `Safe CPU load: ${model.name}`
+          : lang === 'ar'
+            ? `تحميل نموذج llama.cpp: ${model.name}`
+            : `Load llama.cpp: ${model.name}`,
       cancellable: false,
     });
     try {
-      await localLlamaRuntime.loadModel(model, get().settings.llamaInit);
+      await localLlamaRuntime.loadModel(model, get().settings.llamaInit, opts);
       const updated: LocalModelEntry = {
         ...model,
         isDownloaded: true,

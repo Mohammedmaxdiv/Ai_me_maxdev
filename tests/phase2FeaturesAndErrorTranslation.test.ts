@@ -89,6 +89,13 @@ test('Strict Error Translator: eliminates all raw JSON and technical traces, ret
 
   const micError = formatUserErrorMessage('RECORD_AUDIO permission denied', 'ar');
   assert.ok(micError.includes('الميكروفون'));
+
+  const loadWithCause = formatUserErrorMessage(
+    'Failed to load model (llama_init_from_model: unknown model architecture)',
+    'ar'
+  );
+  assert.ok(loadWithCause.includes('تعذر تحميل ملف GGUF'));
+  assert.ok(loadWithCause.includes('unknown model architecture'));
 });
 
 test('Interactive UI Protocol: extracts and sanitizes blocks preventing XSS and unsafe URLs', () => {
